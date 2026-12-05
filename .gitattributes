@@ -1,5 +1,4 @@
-# LF everywhere, so the shell fixtures and snapshots match on Windows too.
+# LF everywhere, as .editorconfig asks, on Windows checkouts too.
 * text=auto eol=lf
 
 *.rs diff=rust
-Cargo.lock linguist-generated=true

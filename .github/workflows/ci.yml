@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets --locked
+      - run: cargo check --all-targets --all-features --locked
 
   # Cargo.toml gives minimum versions; build against exactly those, for the
   # host and for Windows, so a floor that is too low cannot ship.
@@ -117,8 +117,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      # A short-lived crates.io token for this run; no stored secret.
+      # A short-lived crates.io token for this run; no stored secret. cargo
+      # publish uses the runner's own Rust, so the only third-party action
+      # with this job's rights is the pinned one below.
       - uses: rust-lang/crates-io-auth-action@v1
         id: crates-io
       # Pinned to a commit: it runs with the rights to tag and to publish.

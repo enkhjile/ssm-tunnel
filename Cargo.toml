@@ -9,16 +9,14 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/enkhjile/ssm-tunnel"
 description = "AWS SSM remote-host port forwarding through the user's AWS CLI and Session Manager plugin"
-readme = "README.md"
 keywords = ["aws", "ssm", "session-manager", "port-forwarding", "tunnel"]
 categories = ["network-programming"]
 # Anchored with "/": an unanchored name also matches in any subdirectory.
+# Cargo adds Cargo.toml and the README on its own.
 include = [
     "/src/**/*.rs",
     "/examples/**/*.rs",
     "/tests/**/*.rs",
-    "/Cargo.toml",
-    "/README.md",
     "/LICENSE-MIT",
     "/LICENSE-APACHE",
 ]

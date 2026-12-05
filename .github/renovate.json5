@@ -41,13 +41,13 @@
       groupName: 'release tooling',
     },
     {
-      // semantic-release releases on fix: and feat:. Dependency updates are
-      // chore: so they never cut a release on their own; users already get
-      // newer dependencies through their own lockfiles, and a raised
-      // requirement ships with the next fix or feature.
+      // semantic-release releases on fix:, perf:, feat: and reverts.
+      // Dependency updates are chore: so they never cut a release on their
+      // own; users already get newer dependencies through their own
+      // lockfiles, and a raised requirement ships with the next fix or
+      // feature.
       matchPackageNames: ['*'],
       semanticCommitType: 'chore',
-      semanticCommitScope: 'deps',
     },
     {
       // The release action runs on Node 24, which semantic-release 26 does

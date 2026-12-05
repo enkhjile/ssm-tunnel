@@ -22,10 +22,10 @@ Releases are made by [semantic-release](https://semantic-release.gitbook.io/)
 (`.releaserc.json`) in the `release` job of CI, after every other job passes
 on a push to `main`. Write commits as
 [Conventional Commits](https://www.conventionalcommits.org/): while the crate
-is 0.x, `fix:` and `feat:` release a patch, and a breaking change (`!` or a
-`BREAKING CHANGE:` footer) releases a minor version, following Cargo's rule
-that the minor number is the breaking one in 0.x (delete the `releaseRules`
-at 1.0). Other types release nothing. The job tags `v*`, publishes to
+is 0.x, `fix:`, `perf:`, `feat:` and reverts release a patch, and a breaking
+change (`!` or a `BREAKING CHANGE:` footer) releases a minor version,
+following Cargo's rule that the minor number is the breaking one in 0.x
+(delete the `releaseRules` at 1.0). Other types release nothing. The job tags `v*`, publishes to
 crates.io and makes a GitHub release.
 
 Nothing is committed back. The version in `Cargo.toml` stays

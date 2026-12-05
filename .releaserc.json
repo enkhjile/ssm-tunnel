@@ -1,19 +1,17 @@
 {
-  "$schema": "https://json.schemastore.org/semantic-release.json",
   "branches": ["main"],
-  "tagFormat": "v${version}",
+  "preset": "conventionalcommits",
   "plugins": [
     [
       "@semantic-release/commit-analyzer",
       {
-        "preset": "conventionalcommits",
         "releaseRules": [
           { "breaking": true, "release": "minor" },
           { "type": "feat", "release": "patch" }
         ]
       }
     ],
-    ["@semantic-release/release-notes-generator", { "preset": "conventionalcommits" }],
+    "@semantic-release/release-notes-generator",
     "@semantic-release-cargo/semantic-release-cargo",
     "@semantic-release/github"
   ]
