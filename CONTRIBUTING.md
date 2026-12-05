@@ -4,8 +4,10 @@
 
 `cargo test` uses fake AWS tools only, with no credentials or network.
 
-- The unit tests use Unix shell scripts that re-execute the test binary, which
-  dispatches before libtest through a constructor on macOS and glibc Linux.
+- Most unit tests use fixtures (shell scripts, and copies of the test binary
+  that take their role in a constructor before libtest starts), so they run on
+  macOS and glibc Linux. Windows runs the rest, plus its own watchdog and job
+  object tests.
 - `tests/e2e` runs the `tunnel` example as a real consumer, on every
   platform, against copies of its own test binary standing in for `aws` and
   `session-manager-plugin`. Its `main` runs libtest-mimic (`harness = false`)

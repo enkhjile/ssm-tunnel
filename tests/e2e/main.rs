@@ -68,6 +68,8 @@ fn consumer_without_hook(runs: &OsStr) -> ExitCode {
     let mut config = Config::new("i-0123456789abcdef0");
     config.aws_cli = std::env::var_os("SSM_TUNNEL_E2E_AWS").map(PathBuf::from);
     config.session_manager_plugin = std::env::var_os("SSM_TUNNEL_E2E_PLUGIN").map(PathBuf::from);
+    let [aws, _] = ssm_tunnel::dependencies::check(config.aws_cli.as_deref(), None);
+    eprintln!("probe: {aws:?}");
     match Tunnel::open(&config, "db.internal", 5432, &Attempt::new()) {
         Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
@@ -301,7 +303,16 @@ fn a_consumer_without_the_hook_gets_a_clear_error_not_a_second_copy() {
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("dispatch_watchdog"), "{stderr}");
+    let probe = stderr.lines().find(|line| line.starts_with("probe: "));
+    assert!(
+        probe.is_some_and(|line| line.contains("dispatch_watchdog")),
+        "{stderr}"
+    );
+    let error = stderr.lines().find(|line| line.starts_with("error: "));
+    assert!(
+        error.is_some_and(|line| line.contains("dispatch_watchdog")),
+        "{stderr}"
+    );
     let runs = std::fs::read_to_string(runs).unwrap();
     assert_eq!(
         runs.lines().count(),

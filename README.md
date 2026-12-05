@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("connect to {local}, verifying TLS against db.internal");
     attempt.finish()?; // the handshake succeeded: cancelling no longer applies
     let cleanup = attempt.observe_cleanup();
-    drop(tunnel); // the listener and its processes go now
+    drop(tunnel); // its processes are told to stop; nothing waits
     if let Some(report) = cleanup.wait_timeout(Duration::from_secs(10)) {
         println!("remote termination: {:?}", report.outcome);
     }
@@ -52,7 +52,9 @@ readiness until `finish`; when it returns, the tunnel's processes have been
 told to stop. Cancelling one attempt never touches another, even with the
 same settings. `observe_cleanup` resolves with the remote termination outcome
 whether `open` succeeded, failed or was cancelled, including when the session
-ID arrived after startup ended, and with `None` once no report can come.
+ID arrived after startup ended, and with `None` once no report can come:
+`open` failed before starting anything, or every clone of the attempt was
+dropped with no report waiting.
 `Outcome::is_transient` separates a retry-worthy failure from one that needs
 the user (`needs_user_action`: credentials, permissions).
 
@@ -65,9 +67,9 @@ watchdog, cancellation, liveness (`Tunnel::local_addr`), classified
 diagnostics, and remote termination outcomes (`Outcome`, `Cleanup::retry`).
 
 The consumer owns: saved settings, any protection against falling back to a
-direct connection, the database handshake and its TLS identity and IAM token
-(the original host and port, never the loopback address), retry scheduling,
-and how cleanup notices are shown.
+direct connection, the connection made through the tunnel (its handshake, TLS
+identity and any IAM token name the original host and port, never the
+loopback address), retry scheduling, and how cleanup notices are shown.
 
 Raw CLI output is kept out because a traceback can contain the plugin's argv
 and session token.

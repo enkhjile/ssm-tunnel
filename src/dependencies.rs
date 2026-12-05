@@ -24,9 +24,10 @@ pub enum Status {
     Unavailable(String),
 }
 
-/// Checks the AWS CLI and the Session Manager plugin, explicit paths first and
-/// then `PATH`. Each `--version` probe is bounded to three seconds; the two
-/// run at once.
+/// Checks the AWS CLI and the Session Manager plugin, in that order in the
+/// result: each at its explicit path when one is given, otherwise found on
+/// `PATH`. Each `--version` probe is bounded to three seconds; the two run at
+/// once.
 pub fn check(aws: Option<&Path>, plugin: Option<&Path>) -> [Status; 2] {
     let result = thread::scope(|scope| {
         let plugin = scope.spawn(|| check_tool(plugin, PLUGIN, VERSION_CHECK));
@@ -76,8 +77,13 @@ fn probe(path: &Path, name: &str, timeout: Duration) -> Result<bool, &'static st
     command.arg("--version");
     // Reuse the tunnel watchdog so timeout and owner exit clean up descendants
     // too, including Windows children born before a job could be assigned.
-    let mut process = super::process::Process::spawn(command)
-        .map_err(|_| "Could not start. Check executable permissions and installation.")?;
+    let mut process = super::process::Process::spawn(command).map_err(|error| {
+        if super::process::NotDispatched::is(&error) {
+            super::process::NotDispatched::MESSAGE
+        } else {
+            "Could not start. Check executable permissions and installation."
+        }
+    })?;
     let child = process.child.as_mut().expect("live probe");
     let (send, receive) = mpsc::channel();
     for mut output in [

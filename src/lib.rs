@@ -120,10 +120,15 @@ struct AttemptState {
     tunnel: Mutex<Option<Weak<Mutex<process::Process>>>>,
     used: std::sync::atomic::AtomicBool,
 }
+impl AttemptState {
+    /// No tunnel can report any more: an observer still waiting gets `None`.
+    fn no_report(&self) {
+        self.cleanup.update(|slot| slot.closed = true);
+    }
+}
 impl Drop for AttemptState {
     fn drop(&mut self) {
-        // No tunnel can report any more: an observer still waiting gets None.
-        self.cleanup.update(|slot| slot.closed = true);
+        self.no_report();
     }
 }
 impl PartialEq for Attempt {
@@ -221,9 +226,11 @@ impl Attempt {
         AttemptGuard(self.clone())
     }
     /// The remote termination report of this attempt's tunnel, delivered
-    /// once, whether the tunnel was dropped after use, after a failed or
-    /// cancelled startup, or before its session ID arrived. Resolves to `None`
-    /// when no report can come: nothing was started, or it was taken already.
+    /// once, to whichever watch takes it first, whether the tunnel was
+    /// dropped after use, after a failed or cancelled startup, or before its
+    /// session ID arrived. Resolves to `None` once no report can come:
+    /// [`Tunnel::open`] failed before starting anything, or every clone of
+    /// this attempt was dropped with no report waiting.
     pub fn observe_cleanup(&self) -> CleanupWatch {
         CleanupWatch(self.0.cleanup.clone())
     }
@@ -232,8 +239,8 @@ impl Attempt {
         self.0.cleanup.update(|slot| slot.result = Some(result));
     }
     /// Hands the attempt a report as a tunnel would, for consumers' tests.
+    /// Needs the `test-support` feature.
     #[cfg(feature = "test-support")]
-    #[doc(hidden)]
     pub fn report_cleanup(&self, result: Cleanup) {
         self.report(result);
     }
@@ -280,7 +287,8 @@ impl CleanupWatch {
     pub fn try_take(&self) -> Option<Cleanup> {
         lock(&self.0.state).result.take()
     }
-    /// The report, or `None` once none can come.
+    /// The report, or `None` once none can come (see
+    /// [`Attempt::observe_cleanup`]).
     pub fn wait(&self) -> Option<Cleanup> {
         self.wait_until(None)
     }
@@ -459,7 +467,7 @@ fn arguments(config: &Config, host: &str, port: u16) -> Result<Vec<String>, Erro
     {
         return Err(Error::new(
             ErrorKind::InvalidConfig,
-            "SSM requires one TCP database host and a nonzero port; Unix sockets and host lists are not supported.",
+            "SSM forwards to one TCP host and a nonzero port; Unix sockets and host lists are not supported.",
         ));
     }
     let params = serde_json::json!({"host": [host], "portNumber": [port.to_string()], "localPortNumber": ["0"]});
@@ -506,7 +514,7 @@ fn executable(explicit: Option<&Path>, name: &str) -> Result<PathBuf, Error> {
                 .find(|p| p.is_file())
         })
     };
-    found.ok_or_else(|| Error::new(ErrorKind::ToolNotFound, format!("Could not find {name}. Install it or set its absolute path in the SSM connection settings. Desktop apps may have a different PATH.")))
+    found.ok_or_else(|| Error::new(ErrorKind::ToolNotFound, format!("Could not find {name}. Install it or set its absolute path; a desktop app's PATH can differ from a terminal's.")))
 }
 #[cfg(any(windows, test))]
 fn windows_plugin_lookup(aws: &Path, plugin: &Path) -> Result<(), Error> {
@@ -641,9 +649,9 @@ fn diagnostic(line: &str) -> Option<&'static str> {
     {
         Some("Session Manager plugin was not found. Install it or set its absolute path.")
     } else if lower.contains("config profile") || lower.contains("could not be found") {
-        Some("The AWS profile could not be loaded. Check the profile in the connection settings.")
+        Some("The AWS profile could not be loaded. Check the profile name.")
     } else if lower.contains("specify a region") {
-        Some("Set an AWS region in the connection settings or AWS configuration.")
+        Some("Set an AWS region, for this tunnel or in the AWS configuration.")
     } else if lower.contains("expiredtoken")
         || lower.contains("unable to locate credentials")
         || lower.contains("invalidclienttokenid")
@@ -651,7 +659,7 @@ fn diagnostic(line: &str) -> Option<&'static str> {
         Some("AWS credentials are missing, invalid, or expired. Refresh them and retry.")
     } else if lower.contains("connection to destination port failed") {
         Some(
-            "The managed instance could not reach the database. Check its DNS and network access to the database host and port.",
+            "The managed instance could not reach the remote host. Check its DNS and network access to that host and port.",
         )
     } else {
         None
@@ -724,9 +732,10 @@ fn cleanup_session(output: &Mutex<Output>, timeout: Duration) -> Option<String> 
     }
 }
 
-/// An open forward. Dropping it releases the local listener and every process
-/// it started at once; remote termination runs afterwards in the background
-/// and is reported through the [`Attempt`] it was opened with.
+/// An open forward. Dropping it tells every process it started to stop,
+/// which releases the local listener, without waiting for them; remote
+/// termination runs afterwards in the background and is reported through the
+/// [`Attempt`] it was opened with.
 pub struct Tunnel {
     local: SocketAddr,
     process: Arc<Mutex<process::Process>>,
@@ -736,16 +745,23 @@ pub struct Tunnel {
 }
 impl Tunnel {
     /// Starts a forward to `host:port` as the managed instance resolves it,
-    /// blocking until the plugin's loopback listener is ready, the startup
-    /// timeout passes, or `attempt` is cancelled.
+    /// blocking until the plugin's loopback listener is ready, the session
+    /// ends, the startup timeout passes, or `attempt` is cancelled.
     pub fn open(config: &Config, host: &str, port: u16, attempt: &Attempt) -> Result<Self, Error> {
         let deadline = Instant::now() + config.startup_timeout;
-        attempt.check()?;
+        // Claimed first: once this call owns the attempt and starts nothing,
+        // no report can come, and a waiting watch is told so.
         attempt.claim()?;
-        let args = arguments(config, host, port)?;
-        let mut process = process::Process::spawn(command(config, &args)?).map_err(|e| {
-            Error::new(ErrorKind::Spawn, format!("Could not start SSM tunnel: {e}"))
-        })?;
+        let mut process = attempt
+            .check()
+            .and_then(|()| arguments(config, host, port))
+            .and_then(|args| command(config, &args))
+            .and_then(|command| {
+                process::Process::spawn(command).map_err(|e| {
+                    Error::new(ErrorKind::Spawn, format!("Could not start SSM tunnel: {e}"))
+                })
+            })
+            .inspect_err(|_| attempt.0.no_report())?;
         let output = capture_output(process.child.as_mut().unwrap());
         let mut tunnel = Self {
             local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -1325,6 +1341,20 @@ mod tests {
             .unwrap();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert!(error.message().contains("cancelled"));
+    }
+    #[test]
+    fn an_open_that_starts_nothing_resolves_the_watch_with_none() {
+        let cancelled = Attempt::new();
+        cancelled.cancel();
+        for (attempt, config) in [
+            (cancelled, config()),
+            (Attempt::new(), Config::new("not-an-instance")),
+        ] {
+            let mut watch = attempt.observe_cleanup();
+            assert!(Tunnel::open(&config, "host", 5432, &attempt).is_err());
+            let poll = Pin::new(&mut watch).poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(poll, Poll::Ready(None)), "the watch still waits");
+        }
     }
     #[test]
     fn dropping_attempt_owner_cancels_its_worker() {

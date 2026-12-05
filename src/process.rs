@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 use std::{
     collections::VecDeque,
+    fmt,
     io::{self, Read, Write},
     process::{Child, Command, Stdio},
     sync::{
@@ -18,13 +19,28 @@ pub(crate) const COMMAND: &str = "SSM_TUNNEL_WATCHDOG";
 /// watchdog: it would run the consumer's own `main` a second time.
 static DISPATCHED: AtomicBool = AtomicBool::new(false);
 
+/// Why a spawn is refused in a process that never ran `dispatch_watchdog`.
+#[derive(Debug)]
+pub(crate) struct NotDispatched;
+impl NotDispatched {
+    pub(crate) const MESSAGE: &str = "this program does not call ssm_tunnel::dispatch_watchdog() at the start of main, so it cannot supervise the AWS CLI";
+    /// Whether `error` is this refusal.
+    pub(crate) fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+impl fmt::Display for NotDispatched {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+impl std::error::Error for NotDispatched {}
+
 fn dispatched(dispatched: bool) -> io::Result<()> {
     if dispatched {
         Ok(())
     } else {
-        Err(io::Error::other(
-            "this program does not call ssm_tunnel::dispatch_watchdog() at the start of main, so it cannot supervise the AWS CLI",
-        ))
+        Err(io::Error::other(NotDispatched))
     }
 }
 

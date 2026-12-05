@@ -1,8 +1,9 @@
 //! Remote termination outcomes. Never owns the local tunnel or credentials.
 
-/// What a `aws ssm terminate-session` attempt established about the remote
-/// session. Only bounded, recognised CLI diagnostics pick an outcome other
-/// than [`Outcome::Unconfirmed`]; raw output is never kept.
+/// What an `aws ssm terminate-session` attempt established about the remote
+/// session. Only a recognised response or diagnostic, a timeout or a missing
+/// session ID picks an outcome other than [`Outcome::Unconfirmed`]; raw output
+/// is never kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Outcome {
