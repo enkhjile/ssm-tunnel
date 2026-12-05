@@ -2,14 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, release]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Superseded pull request runs are cancelled; runs on main never are, so a
+# Superseded pull request runs are cancelled; pushed runs never are, so a
 # release in progress is never cut off.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -100,32 +100,38 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo publish --dry-run --locked
 
-  # semantic-release (.releaserc.json): from the Conventional Commits since
-  # the last tag, the version, the tag, crates.io and the GitHub release with
-  # its notes. It pushes no commit: the version is set only in this run.
+  # semantic-release (release.config.mjs), from the Conventional Commits
+  # since the last tag. On release: the version, the tag, crates.io and the
+  # GitHub release with its notes. It pushes no commit: the version is set
+  # only in this run.
   release:
-    needs: [fmt, clippy, test, msrv, minimal-versions, docs, package]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: &checks [fmt, clippy, test, msrv, minimal-versions, docs, package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     environment: release
+    # One release at a time across both branches, never cancelled: two runs
+    # would race for the same tag.
+    concurrency: &release-concurrency
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: write # tag, GitHub release
-      issues: write # comments on issues a release resolves
-      pull-requests: write # ... and on the pull requests it ships
       id-token: write # crates.io trusted publishing
-    steps:
-      - uses: actions/checkout@v7
+    steps: &release-steps
+      # Pinned to commits from here on: these steps run with the rights to
+      # tag and to publish.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      # A short-lived crates.io token for this run; no stored secret. cargo
-      # publish uses the runner's own Rust, so the only third-party action
-      # with this job's rights is the pinned one below.
-      - uses: rust-lang/crates-io-auth-action@v1
+          persist-credentials: false
+      # A short-lived crates.io token for this run; no stored secret.
+      - if: github.ref == 'refs/heads/release'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-io
-      # Pinned to a commit: it runs with the rights to tag and to publish.
-      # It installs semantic-release and the plugins below, in exact versions,
+      # Installs semantic-release and the plugins below, in exact versions,
       # and runs them on its own Node 24: semantic-release 26 needs Node 26,
-      # and the preset's 10.x needs 26's changelog writer.
+      # and the preset's 10.x needs 26's changelog writer. cargo publish uses
+      # the runner's own Rust.
       - uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
         with:
           semantic_version: 25.0.9
@@ -135,3 +141,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+
+  # On main: the prerelease tag (v0.2.0-main.1) and nothing else.
+  prerelease:
+    needs: *checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: *release-concurrency
+    permissions:
+      contents: write # tag
+    steps: *release-steps

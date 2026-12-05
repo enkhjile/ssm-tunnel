@@ -5,7 +5,7 @@
   lockFileMaintenance: {
     enabled: true,
   },
-  // The release job's semantic-release and plugin versions live in ci.yml,
+  // The release jobs' semantic-release and plugin versions live in ci.yml,
   // where no built-in manager reads them.
   customManagers: [
     {

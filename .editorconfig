@@ -9,7 +9,7 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-[*.{yml,yaml,json,json5}]
+[*.{yml,yaml,json,json5,mjs}]
 indent_size = 2
 
 # Two trailing spaces are a line break in Markdown.
