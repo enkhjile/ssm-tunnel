@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "ssm-tunnel"
-version = "0.1.0"
+version = "0.0.0-semantically-released"
 dependencies = [
  "libc",
  "libtest-mimic",

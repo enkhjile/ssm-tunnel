@@ -1,6 +1,8 @@
 [package]
 name = "ssm-tunnel"
-version = "0.1.0"
+# Set by semantic-release from the commits since the last tag, in CI only,
+# just before publishing: the tags and crates.io hold the real versions.
+version = "0.0.0-semantically-released"
 edition = "2024"
 # let-chains.
 rust-version = "1.88"
@@ -10,14 +12,13 @@ description = "AWS SSM remote-host port forwarding through the user's AWS CLI an
 readme = "README.md"
 keywords = ["aws", "ssm", "session-manager", "port-forwarding", "tunnel"]
 categories = ["network-programming"]
-# Anchored with "/": an unanchored name also matches inside node_modules/.
+# Anchored with "/": an unanchored name also matches in any subdirectory.
 include = [
     "/src/**/*.rs",
     "/examples/**/*.rs",
     "/tests/**/*.rs",
     "/Cargo.toml",
     "/README.md",
-    "/CHANGELOG.md",
     "/LICENSE-MIT",
     "/LICENSE-APACHE",
 ]

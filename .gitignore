@@ -8,5 +8,3 @@
 *.swp
 .DS_Store
 
-# Release tooling
-node_modules/

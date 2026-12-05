@@ -1,10 +1,28 @@
 {
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   extends: ['config:recommended', ':semanticCommits', 'schedule:weekly'],
-  // Refresh transitive versions in Cargo.lock and package-lock.json too.
+  // Refresh transitive versions in Cargo.lock too.
   lockFileMaintenance: {
     enabled: true,
   },
+  // The release job's semantic-release and plugin versions live in ci.yml,
+  // where no built-in manager reads them.
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^\\.github/workflows/ci\\.yml$/'],
+      matchStrings: ['semantic_version: (?<currentValue>\\d+\\.\\d+\\.\\d+)'],
+      depNameTemplate: 'semantic-release',
+      datasourceTemplate: 'npm',
+    },
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^\\.github/workflows/ci\\.yml$/'],
+      // A plugin under extra_plugins: an npm name with an exact version.
+      matchStrings: ['\\s(?<depName>(?:@[\\w.-]+/)?[\\w.-]+)@(?<currentValue>\\d+\\.\\d+\\.\\d+)'],
+      datasourceTemplate: 'npm',
+    },
+  ],
   packageRules: [
     {
       matchManagers: ['cargo'],
@@ -19,7 +37,7 @@
       groupName: 'GitHub Actions',
     },
     {
-      matchManagers: ['npm'],
+      matchManagers: ['custom.regex'],
       groupName: 'release tooling',
     },
     {
@@ -30,6 +48,17 @@
       matchPackageNames: ['*'],
       semanticCommitType: 'chore',
       semanticCommitScope: 'deps',
+    },
+    {
+      // The release action runs on Node 24, which semantic-release 26 does
+      // not support, and preset 10 needs semantic-release 26. Lift both when
+      // the action moves to a newer Node.
+      matchPackageNames: ['semantic-release'],
+      allowedVersions: '<26',
+    },
+    {
+      matchPackageNames: ['conventional-changelog-conventionalcommits'],
+      allowedVersions: '<10',
     },
     {
       // The msrv job pins Rust 1.88 on purpose; it moves only with

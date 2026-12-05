@@ -19,26 +19,34 @@
 ## Releasing
 
 Releases are made by [semantic-release](https://semantic-release.gitbook.io/)
-(`.releaserc.yaml`) in the `release` job of CI, after every other job passes
+(`.releaserc.json`) in the `release` job of CI, after every other job passes
 on a push to `main`. Write commits as
 [Conventional Commits](https://www.conventionalcommits.org/): while the crate
 is 0.x, `fix:` and `feat:` release a patch, and a breaking change (`!` or a
-`BREAKING CHANGE:` footer) releases a minor version. Other types release
-nothing. The job updates `CHANGELOG.md`, the crate version and
-`Cargo.lock`, pushes a `chore(release)` commit and a `v*` tag, publishes to
+`BREAKING CHANGE:` footer) releases a minor version, following Cargo's rule
+that the minor number is the breaking one in 0.x (delete the `releaseRules`
+at 1.0). Other types release nothing. The job tags `v*`, publishes to
 crates.io and makes a GitHub release.
+
+Nothing is committed back. The version in `Cargo.toml` stays
+`0.0.0-semantically-released`, as semantic-release suggests; the job sets the
+real one only in its own checkout before publishing, so the tags and
+crates.io are the record of versions. The release notes live only in the
+GitHub releases.
 
 crates.io is reached through
 [trusted publishing](https://crates.io/docs/trusted-publishing), so no token
 is stored. Trusted publishing needs the crate to exist, so the first version
-is published by hand:
+is published by hand, from a clean checkout of `main`:
 
-1. `cargo publish -p ssm-tunnel` (0.1.0), from a clean checkout of `main`.
-2. `git tag v0.1.0` and push it with `main`. Without that tag semantic-release
-   would treat the next release as the first and call it 1.0.0.
-3. On crates.io, under the crate's settings, add a trusted publisher: this
+1. Set `version = "0.1.0"` in `Cargo.toml` without committing it, run
+   `cargo publish --allow-dirty`, then `git checkout Cargo.toml Cargo.lock`.
+2. `git tag v0.1.0` and push the tag. Without it semantic-release would treat
+   the next release as the first and call it 1.0.0.
+3. Make the GitHub release for `v0.1.0`, for example with
+   `gh release create v0.1.0 --title v0.1.0 --notes "First release."`.
+4. On crates.io, under the crate's settings, add a trusted publisher: this
    repository, workflow `ci.yml`, environment `release`.
-4. If `main` is protected, let GitHub Actions push the release commit.
 
 ## License
 

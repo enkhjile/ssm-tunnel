@@ -3,4 +3,3 @@
 
 *.rs diff=rust
 Cargo.lock linguist-generated=true
-package-lock.json linguist-generated=true
