@@ -1,0 +1,41 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended', ':semanticCommits', 'schedule:weekly'],
+  // Refresh transitive versions in Cargo.lock and package-lock.json too.
+  lockFileMaintenance: {
+    enabled: true,
+  },
+  packageRules: [
+    {
+      matchManagers: ['cargo'],
+      groupName: 'cargo dependencies',
+      // Cargo.toml holds minimum versions so users can pick their own: move
+      // only Cargo.lock while an update fits, and raise a requirement only
+      // when it no longer does.
+      rangeStrategy: 'update-lockfile',
+    },
+    {
+      matchManagers: ['github-actions'],
+      groupName: 'GitHub Actions',
+    },
+    {
+      matchManagers: ['npm'],
+      groupName: 'release tooling',
+    },
+    {
+      // semantic-release releases on fix: and feat:. Dependency updates are
+      // chore: so they never cut a release on their own; users already get
+      // newer dependencies through their own lockfiles, and a raised
+      // requirement ships with the next fix or feature.
+      matchPackageNames: ['*'],
+      semanticCommitType: 'chore',
+      semanticCommitScope: 'deps',
+    },
+    {
+      // The msrv job pins Rust 1.88 on purpose; it moves only with
+      // rust-version.
+      matchPackageNames: ['dtolnay/rust-toolchain'],
+      enabled: false,
+    },
+  ],
+}

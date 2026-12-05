@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Release tooling
+node_modules/
