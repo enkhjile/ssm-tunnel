@@ -57,7 +57,7 @@ libtest-mimic = "0.8.2"
 # The fakes are copies of the test binary, which must take its role before a
 # harness parses its arguments: its own main runs libtest-mimic afterwards.
 [[test]]
-name = "end_to_end"
+name = "e2e"
 harness = false
 
 [features]
