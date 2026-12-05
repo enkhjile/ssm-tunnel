@@ -8,8 +8,8 @@
   dispatches before libtest through a constructor on macOS and glibc Linux.
 - `tests/end_to_end` runs the `tunnel` example as a real consumer, on every
   platform, against copies of its own test binary standing in for `aws` and
-  `session-manager-plugin`. It has its own runner (`harness = false`) so a
-  copy can take its role before any harness starts.
+  `session-manager-plugin`. Its `main` runs libtest-mimic (`harness = false`)
+  only after a copy has had the chance to take its role.
 - `cargo test --test end_to_end -- --ignored` runs `live_aws_round_trip`
   against real AWS: set `SSM_TUNNEL_LIVE_TARGET`, `SSM_TUNNEL_LIVE_HOST` and
   `SSM_TUNNEL_LIVE_PORT` (optionally `SSM_TUNNEL_LIVE_PROFILE` and

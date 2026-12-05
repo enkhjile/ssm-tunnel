@@ -4,16 +4,16 @@
 //! opt-in check against a real managed instance (`--ignored`).
 //!
 //! The fakes are copies of this binary, which picks its role from the name it
-//! runs under. That is why it has its own small runner (`harness = false`):
-//! libtest would start before the fake could take over.
+//! runs under. That is why it runs libtest-mimic from its own `main`
+//! (`harness = false`): libtest would parse a fake's arguments as its own.
+use libtest_mimic::{Arguments, Trial};
 use ssm_tunnel::{Attempt, Config, Tunnel};
 use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpStream},
-    panic,
     path::PathBuf,
-    process::{Child, Command, ExitCode, Stdio},
+    process::{Child, Command, ExitCode, ExitStatus, Output, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -25,21 +25,14 @@ mod fake;
 /// `dispatch_watchdog` and appends a line to that file each time it starts.
 const WITHOUT_HOOK: &str = "SSM_TUNNEL_E2E_WITHOUT_HOOK";
 
-type Test = (&'static str, fn());
-/// Each test function with its name, written once.
-macro_rules! tests {
-    ($($test:ident),* $(,)?) => {
-        &[$((stringify!($test), $test as fn())),*]
+macro_rules! trial {
+    ($test:ident) => {
+        Trial::test(stringify!($test), || {
+            $test();
+            Ok(())
+        })
     };
 }
-const TESTS: &[Test] = tests![
-    opens_and_closes_through_main,
-    killing_the_consumer_releases_listener_and_descendants,
-    a_consumer_without_the_hook_gets_a_clear_error_not_a_second_copy,
-    startup_failure_is_classified_without_raw_output,
-    remote_termination_failures_are_reported_after_local_release,
-];
-const IGNORED: &[Test] = tests![live_aws_round_trip];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,67 +44,15 @@ fn main() -> ExitCode {
     if let Some(runs) = std::env::var_os(WITHOUT_HOOK) {
         return consumer_without_hook(&runs);
     }
-    run_tests(&args)
-}
-
-/// Understands the arguments `cargo test` and nextest pass: name filters,
-/// `--exact`, `--ignored`, `--include-ignored` and `--list`. Others are
-/// accepted and ignored.
-fn run_tests(args: &[String]) -> ExitCode {
-    let flag = |name: &str| args.iter().any(|arg| arg == name);
-    let filters: Vec<&str> = args
-        .iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .map(String::as_str)
-        .collect();
-    let chosen = |name: &str| {
-        filters.is_empty()
-            || filters.iter().any(|filter| {
-                if flag("--exact") {
-                    name == *filter
-                } else {
-                    name.contains(filter)
-                }
-            })
-    };
-    let pool: Vec<&Test> = if flag("--ignored") {
-        IGNORED.iter().collect()
-    } else if flag("--include-ignored") {
-        TESTS.iter().chain(IGNORED).collect()
-    } else {
-        TESTS.iter().collect()
-    };
-    let selected: Vec<&Test> = pool.into_iter().filter(|(name, _)| chosen(name)).collect();
-    if flag("--list") {
-        for (name, _) in &selected {
-            println!("{name}: test");
-        }
-        return ExitCode::SUCCESS;
-    }
-    println!("\nrunning {} tests", selected.len());
-    let mut failed = Vec::new();
-    for (name, test) in &selected {
-        let result = panic::catch_unwind(*test);
-        println!(
-            "test {name} ... {}",
-            if result.is_ok() { "ok" } else { "FAILED" }
-        );
-        if result.is_err() {
-            failed.push(*name);
-        }
-    }
-    let passed = selected.len() - failed.len();
-    if failed.is_empty() {
-        println!("\ntest result: ok. {passed} passed; 0 failed\n");
-        ExitCode::SUCCESS
-    } else {
-        println!("\nfailures:\n    {}", failed.join("\n    "));
-        println!(
-            "\ntest result: FAILED. {passed} passed; {} failed\n",
-            failed.len()
-        );
-        ExitCode::FAILURE
-    }
+    let trials = vec![
+        trial!(opens_and_closes_through_main),
+        trial!(killing_the_consumer_releases_listener_and_descendants),
+        trial!(a_consumer_without_the_hook_gets_a_clear_error_not_a_second_copy),
+        trial!(startup_failure_is_classified_without_raw_output),
+        trial!(remote_termination_failures_are_reported_after_local_release),
+        trial!(live_aws_round_trip).with_ignored_flag(true),
+    ];
+    libtest_mimic::run(&Arguments::from_args(), trials).exit_code()
 }
 
 /// A consumer that forgot the hook. If the crate re-executed it as a
@@ -193,9 +134,7 @@ impl Tools {
             .arg(&self.plugin)
             .args(extra)
             .env("FAKE_AWS_STATE", &self.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(Stdio::null());
         command
     }
     fn events(&self) -> Vec<String> {
@@ -221,25 +160,54 @@ impl Drop for Tools {
     }
 }
 
-/// Reads the child's stdout lines as they come, without blocking the test.
-fn lines(child: &mut Child) -> mpsc::Receiver<String> {
-    let (send, receive) = mpsc::channel();
-    let stdout = child.stdout.take().unwrap();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if send.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    receive
+/// A spawned process, killed if the test ends before it does, so a failed
+/// test leaves nothing running.
+struct Running {
+    child: Child,
+    lines: mpsc::Receiver<String>,
 }
-fn expect(lines: &mpsc::Receiver<String>, prefix: &str) -> String {
-    let line = lines
-        .recv_timeout(Duration::from_secs(30))
-        .unwrap_or_else(|_| panic!("no {prefix:?} line"));
-    assert!(line.starts_with(prefix), "{line:?} is not {prefix:?}");
-    line[prefix.len()..].trim().to_owned()
+impl Running {
+    /// Spawns `command` through `ssm_tunnel::spawn`, since the tests spawn
+    /// from several threads at once, reading its stdout lines as they come.
+    /// Its stderr is passed through, so a failure shows why.
+    fn start(command: &mut Command) -> Self {
+        let mut child = ssm_tunnel::spawn(command.stdout(Stdio::piped())).unwrap();
+        let (send, lines) = mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+    /// The rest of the next line, which must start with `prefix`.
+    fn expect(&self, prefix: &str) -> String {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("no {prefix:?} line"));
+        assert!(line.starts_with(prefix), "{line:?} is not {prefix:?}");
+        line[prefix.len()..].trim().to_owned()
+    }
+    fn wait(&mut self) -> ExitStatus {
+        self.child.wait().unwrap()
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+/// Runs `command` to the end, capturing both streams.
+fn output(command: &mut Command) -> Output {
+    ssm_tunnel::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+        .unwrap()
+        .wait_with_output()
+        .unwrap()
 }
 fn wait_closed(address: SocketAddr, within: Duration) {
     let deadline = Instant::now() + within;
@@ -249,7 +217,6 @@ fn wait_closed(address: SocketAddr, within: Duration) {
     }
 }
 /// Fails unless every process in `pids` is gone by `deadline`.
-#[cfg(unix)]
 fn wait_dead(pids: &[u32], deadline: Instant, what: &str) {
     for &pid in pids {
         while alive(pid) {
@@ -260,29 +227,41 @@ fn wait_dead(pids: &[u32], deadline: Instant, what: &str) {
 }
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: the handle is checked before use and closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
 }
 
 fn opens_and_closes_through_main() {
     let tools = Tools::new("open");
-    let mut child = tools.example(&[]).spawn().unwrap();
-    let out = lines(&mut child);
-    let address: SocketAddr = expect(&out, "ready ").parse().unwrap();
+    let mut example = Running::start(&mut tools.example(&[]));
+    let address: SocketAddr = example.expect("ready ").parse().unwrap();
     assert!(address.ip().is_loopback());
-    assert_eq!(expect(&out, "read "), "fake-db");
-    assert_eq!(expect(&out, "cleanup "), "Confirmed fake-session-1");
-    assert!(child.wait().unwrap().success());
+    assert_eq!(example.expect("read "), "fake-db");
+    assert_eq!(example.expect("cleanup "), "Confirmed fake-session-1");
+    assert!(example.wait().success());
     wait_closed(address, Duration::from_secs(3));
     let events = tools.events();
     assert!(
         events.iter().any(|e| e == "terminate fake-session-1"),
         "{events:?}"
     );
-    #[cfg(unix)]
     wait_dead(
         &tools.pids(),
         Instant::now() + Duration::from_secs(3),
@@ -292,38 +271,34 @@ fn opens_and_closes_through_main() {
 
 fn killing_the_consumer_releases_listener_and_descendants() {
     let tools = Tools::new("kill");
-    let mut child = tools.example(&["--hold"]).spawn().unwrap();
-    let out = lines(&mut child);
-    let address: SocketAddr = expect(&out, "ready ").parse().unwrap();
-    expect(&out, "read ");
-    expect(&out, "holding");
+    let mut example = Running::start(&mut tools.example(&["--hold"]));
+    let address: SocketAddr = example.expect("ready ").parse().unwrap();
+    example.expect("read ");
+    example.expect("holding");
     let pids = tools.pids();
     assert_eq!(pids.len(), 2, "fake CLI and plugin: {:?}", tools.events());
-    #[cfg(unix)]
     assert!(pids.iter().all(|&pid| alive(pid)));
     assert!(TcpStream::connect(address).is_ok());
 
     // SIGKILL on Unix, TerminateProcess on Windows: no destructor runs.
-    child.kill().unwrap();
-    child.wait().unwrap();
-    #[cfg(unix)]
+    example.child.kill().unwrap();
+    example.wait();
     let killed = Instant::now();
     wait_closed(address, Duration::from_secs(3));
-    #[cfg(unix)]
     wait_dead(&pids, killed + Duration::from_secs(3), "outlived its owner");
 }
 
 fn a_consumer_without_the_hook_gets_a_clear_error_not_a_second_copy() {
     let tools = Tools::new("hook");
     let runs = tools.root.join("runs");
-    let output = Command::new(std::env::current_exe().unwrap())
-        .env(WITHOUT_HOOK, &runs)
-        .env("SSM_TUNNEL_E2E_AWS", &tools.aws)
-        .env("SSM_TUNNEL_E2E_PLUGIN", &tools.plugin)
-        .env("FAKE_AWS_STATE", &tools.root)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new(std::env::current_exe().unwrap())
+            .env(WITHOUT_HOOK, &runs)
+            .env("SSM_TUNNEL_E2E_AWS", &tools.aws)
+            .env("SSM_TUNNEL_E2E_PLUGIN", &tools.plugin)
+            .env("FAKE_AWS_STATE", &tools.root)
+            .stdin(Stdio::null()),
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("dispatch_watchdog"), "{stderr}");
@@ -342,11 +317,7 @@ fn a_consumer_without_the_hook_gets_a_clear_error_not_a_second_copy() {
 
 fn startup_failure_is_classified_without_raw_output() {
     let tools = Tools::new("fail");
-    let output = tools
-        .example(&[])
-        .env("FAKE_AWS_START", "fail")
-        .output()
-        .unwrap();
+    let output = output(tools.example(&[]).env("FAKE_AWS_START", "fail"));
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -364,18 +335,13 @@ fn remote_termination_failures_are_reported_after_local_release() {
         ("hang", "Transient fake-session-1"),
     ] {
         let tools = Tools::new(behaviour);
-        let mut child = tools
-            .example(&[])
-            .env("FAKE_AWS_TERMINATE", behaviour)
-            .spawn()
-            .unwrap();
-        let out = lines(&mut child);
-        let address: SocketAddr = expect(&out, "ready ").parse().unwrap();
-        expect(&out, "read ");
+        let mut example = Running::start(tools.example(&[]).env("FAKE_AWS_TERMINATE", behaviour));
+        let address: SocketAddr = example.expect("ready ").parse().unwrap();
+        example.expect("read ");
         // The listener goes before AWS answers, however long that takes.
         wait_closed(address, Duration::from_secs(3));
-        assert_eq!(expect(&out, "cleanup "), expected);
-        assert!(child.wait().unwrap().success());
+        assert_eq!(example.expect("cleanup "), expected);
+        assert!(example.wait().success());
     }
 }
 
@@ -396,12 +362,11 @@ fn live_aws_round_trip() {
             command.args([flag, &value]);
         }
     }
-    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
-    let out = lines(&mut child);
-    let address: SocketAddr = expect(&out, "ready ").parse().unwrap();
-    expect(&out, "read ");
-    let cleanup = expect(&out, "cleanup ");
+    let mut example = Running::start(&mut command);
+    let address: SocketAddr = example.expect("ready ").parse().unwrap();
+    example.expect("read ");
+    let cleanup = example.expect("cleanup ");
     assert!(cleanup.starts_with("Confirmed "), "{cleanup}");
-    assert!(child.wait().unwrap().success());
+    assert!(example.wait().success());
     wait_closed(address, Duration::from_secs(3));
 }

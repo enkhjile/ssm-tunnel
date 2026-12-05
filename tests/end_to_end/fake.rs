@@ -8,7 +8,7 @@
 //! pid under `FAKE_AWS_STATE`, so a test can check that none outlives its
 //! owner.
 //!
-//! - `FAKE_AWS_START`: `ready` (default), `hang` (bind, never report), `fail`.
+//! - `FAKE_AWS_START`: `ready` (default) or `fail`.
 //! - `FAKE_AWS_TERMINATE`: `ok` (default), `denied`, `throttled`, `hang`.
 use std::{
     io::Write,
@@ -98,10 +98,8 @@ fn plugin(args: &[String]) -> ExitCode {
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     record(&format!("listening {port}"));
-    if std::env::var("FAKE_AWS_START").as_deref() != Ok("hang") {
-        println!("Port {port} opened for sessionId {SESSION}.");
-        let _ = std::io::stdout().flush();
-    }
+    println!("Port {port} opened for sessionId {SESSION}.");
+    let _ = std::io::stdout().flush();
     for mut stream in listener.incoming().flatten() {
         let _ = stream.write_all(b"fake-db\n");
     }
