@@ -53,9 +53,9 @@ fn check_tool(explicit: Option<&Path>, tool: Tool, timeout: Duration) -> Status 
     if explicit.is_some_and(|path| !path.is_absolute()) {
         return Status::Unavailable("Choose an absolute executable path.".into());
     }
-    let choose = format!("Choose the {} executable.", tool.name());
+    let choose = || format!("Choose the {} executable.", tool.name());
     if tool == Tool::Plugin && explicit.is_some_and(|path| !tool.is_named_by(path)) {
-        return Status::WrongExecutable(choose);
+        return Status::WrongExecutable(choose());
     }
     let Ok(path) = super::executable(explicit, tool) else {
         return Status::Missing;
@@ -63,7 +63,7 @@ fn check_tool(explicit: Option<&Path>, tool: Tool, timeout: Duration) -> Status 
     match probe(&path, tool, timeout) {
         Ok(true) => Status::Found(path),
         Ok(false) => {
-            Status::WrongExecutable(format!("Not recognized as {}. {choose}", tool.label()))
+            Status::WrongExecutable(format!("Not recognized as {}. {}", tool.label(), choose()))
         }
         Err(message) => Status::Unavailable(message.into()),
     }
@@ -82,7 +82,7 @@ fn probe(path: &Path, tool: Tool, timeout: Duration) -> Result<bool, &'static st
         }
     })?;
     // The deadline below also covers reaching the pipes' end.
-    let receive = process.read_capped(|_| {});
+    let (receive, _) = process.read_capped();
     let deadline = Instant::now() + timeout;
     loop {
         match process.try_wait() {

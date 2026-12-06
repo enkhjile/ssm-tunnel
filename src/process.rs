@@ -1,18 +1,19 @@
 //! A small re-exec watchdog: its stdin belongs only to the app. EOF ends the
 //! entire CLI process group, including the plugin, even after an app crash.
 #[cfg(any(unix, test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     collections::VecDeque,
     fmt,
     io::{self, Read, Write},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
+    time::Instant,
 };
 pub(crate) const COMMAND: &str = "SSM_TUNNEL_WATCHDOG";
 /// Set once `dispatch_watchdog` has run in this process and found it is not
@@ -51,10 +52,11 @@ pub(crate) enum Pipe {
     Stderr,
 }
 
+/// Each pipe's output, as [`Process::read_capped`] sends it.
+pub(crate) type PipeOutputs = mpsc::Receiver<(Pipe, io::Result<Vec<u8>>)>;
+
 pub(crate) struct Process {
     pub child: Option<Child>,
-    /// Told to stop by its owner, rather than ending on its own.
-    pub stopped: bool,
 }
 impl Process {
     pub fn spawn(command: Command) -> io::Result<Self> {
@@ -95,14 +97,19 @@ impl Process {
         }
         Ok(Self {
             child: Some(crate::sys::spawn(&mut helper)?),
-            stopped: false,
         })
     }
     pub fn stop(&mut self) {
-        self.stopped = true;
         if let Some(child) = &mut self.child {
             drop(child.stdin.take());
         }
+    }
+    /// Whether its owner told it to stop, rather than it ending on its own:
+    /// `stop` is all that closes the watchdog's stdin.
+    pub fn stopped(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|child| child.stdin.is_none())
     }
     pub fn running(&mut self) -> bool {
         matches!(self.try_wait(), Ok(None))
@@ -127,28 +134,34 @@ impl Process {
     /// Reads both pipes to their end, each on a thread of its own, and sends
     /// what each held. At most one byte past [`crate::OUTPUT_LIMIT`] is kept,
     /// so oversized output can still be told apart, but every byte is read:
-    /// a full pipe would block the CLI before it exits. `on_stdout` sees
-    /// stdout's kept bytes after every read.
-    pub fn read_capped(
-        &mut self,
-        on_stdout: impl FnMut(&[u8]) + Send + 'static,
-    ) -> mpsc::Receiver<(Pipe, io::Result<Vec<u8>>)> {
+    /// a full pipe would block the CLI before it exits. Also returns when the
+    /// watchdog's exit marker first appeared on stdout.
+    pub fn read_capped(&mut self) -> (PipeOutputs, Arc<OnceLock<Instant>>) {
         let (send, receive) = mpsc::channel();
-        let mut on_stdout = Some(on_stdout);
+        let exited = Arc::new(OnceLock::new());
         for (pipe, mut reader) in self.take_pipes() {
             let send = send.clone();
-            let mut on_read = on_stdout.take().filter(|_| pipe == Pipe::Stdout);
+            let exited = (pipe == Pipe::Stdout).then(|| exited.clone());
             thread::spawn(move || {
+                let marker = crate::EXITED.as_bytes();
                 let mut bytes = Vec::new();
                 let mut buffer = [0u8; 1024];
                 let result = loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break Ok(bytes),
                         Ok(count) => {
+                            // Only the new bytes, and the end of the old ones a
+                            // marker could straddle, need searching.
+                            let fresh = bytes.len().saturating_sub(marker.len() - 1);
                             let room = (crate::OUTPUT_LIMIT + 1).saturating_sub(bytes.len());
                             bytes.extend_from_slice(&buffer[..count.min(room)]);
-                            if let Some(on_read) = &mut on_read {
-                                on_read(&bytes);
+                            if let Some(exited) = &exited
+                                && exited.get().is_none()
+                                && bytes[fresh..]
+                                    .windows(marker.len())
+                                    .any(|part| part == marker)
+                            {
+                                let _ = exited.set(Instant::now());
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -158,7 +171,7 @@ impl Process {
                 let _ = send.send((pipe, result));
             });
         }
-        receive
+        (receive, exited)
     }
 }
 impl Drop for Process {
@@ -613,7 +626,6 @@ mod windows_tests {
             .stdout(Stdio::piped());
         let mut process = Process {
             child: Some(crate::sys::spawn(&mut command).unwrap()),
-            stopped: false,
         };
         let stdout = process.child.as_mut().unwrap().stdout.take().unwrap();
         let (send, receive) = mpsc::channel();

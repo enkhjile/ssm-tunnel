@@ -1,13 +1,12 @@
 //! Remote termination: running `aws ssm terminate-session` and reading what
 //! it says. Never owns the local tunnel or credentials.
 use crate::{
-    Config, EXITED, Error, OUTPUT_LIMIT, Tool, aws_command, command, executable, lock,
+    Config, Error, OUTPUT_LIMIT, Tool, aws_command, command, executable,
     process::{self, Pipe},
     profile_and_region, without_exit_marker,
 };
 use std::{
     process::Command,
-    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -218,22 +217,12 @@ fn receive_cleanup_pipe<T>(
 
 fn run_cleanup(command: Command, session: &str, timeout: Duration) -> Outcome {
     let command_deadline = Instant::now() + timeout;
-    let exited = Arc::new(Mutex::new(None));
     let Ok(mut process) = process::Process::spawn(command) else {
         return Outcome::Unconfirmed;
     };
-    let receive = {
-        let exited = exited.clone();
-        process.read_capped(move |stdout| {
-            let mut exited = lock(&exited);
-            let marker = EXITED.as_bytes();
-            if exited.is_none() && stdout.windows(marker.len()).any(|part| part == marker) {
-                *exited = Some(Instant::now());
-            }
-        })
-    };
+    let (receive, exited) = process.read_capped();
     let success = loop {
-        let (deadline, timeout_outcome) = cleanup_deadline(command_deadline, *lock(&exited));
+        let (deadline, timeout_outcome) = cleanup_deadline(command_deadline, exited.get().copied());
         if Instant::now() >= deadline {
             process.stop();
             return timeout_outcome;
@@ -248,7 +237,7 @@ fn run_cleanup(command: Command, session: &str, timeout: Duration) -> Outcome {
     let mut stderr = Vec::new();
     for _ in 0..2 {
         match receive_cleanup_pipe(
-            || cleanup_deadline(command_deadline, *lock(&exited)).0,
+            || cleanup_deadline(command_deadline, exited.get().copied()).0,
             |timeout| receive.recv_timeout(timeout),
         ) {
             Some((Pipe::Stdout, Ok(bytes))) => stdout = bytes,
@@ -277,11 +266,9 @@ pub(crate) fn terminate(config: &Config, session: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config;
     #[cfg(unix)]
     use crate::{SETTLE, write_script};
-    fn config() -> Config {
-        Config::new("i-0123456789abcdef0")
-    }
     #[test]
     fn retry_needs_a_session_and_an_unconfirmed_outcome() {
         for (session, outcome, expected) in [

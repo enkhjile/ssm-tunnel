@@ -769,9 +769,9 @@ impl Tunnel {
     /// and the attempt is not cancelled. Check before every new socket.
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         self.attempt.ensure_not_cancelled()?;
-        let running = lock(&self.process).running();
+        let mut process = lock(&self.process);
         let output = lock(&self.output);
-        if running && !output.closed {
+        if live(&mut process, &output) {
             Ok(self.local)
         } else {
             Err(Error::new(
@@ -787,6 +787,13 @@ impl Tunnel {
     }
 }
 
+/// Whether a tunnel is still up: its process runs and the CLI has not said
+/// the session closed. Takes guards, since `Drop` reads it under the process
+/// lock.
+fn live(process: &mut process::Process, output: &Output) -> bool {
+    process.running() && !output.closed
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
         // Read before stopping it: a CLI that ended without being told to,
@@ -795,7 +802,7 @@ impl Drop for Tunnel {
         // about. One stopped by `cancel` or a timeout might have.
         let ended_unasked = {
             let mut process = lock(&self.process);
-            let ended = !process.stopped && (lock(&self.output).closed || !process.running());
+            let ended = !process.stopped() && !live(&mut process, &lock(&self.output));
             process.stop();
             ended
         };
@@ -844,11 +851,13 @@ fn exits_within(pid: i32, within: Duration) -> bool {
 }
 
 #[cfg(test)]
+fn config() -> Config {
+    Config::new("i-0123456789abcdef0")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn config() -> Config {
-        Config::new("i-0123456789abcdef0")
-    }
     #[test]
     fn cleanup_waits_for_late_stdout_but_not_indefinitely() {
         let output = Arc::new(Mutex::new(Output::default()));
@@ -1170,6 +1179,10 @@ mod lifecycle_tests {
         attempt: Attempt,
     }
     impl Fixture {
+        fn open_on_thread(&self, attempt: &Attempt) -> thread::JoinHandle<Result<Tunnel, Error>> {
+            let (config, attempt) = (self.config.clone(), attempt.clone());
+            thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
+        }
         fn open(&self) -> Tunnel {
             Tunnel::open(&self.config, "db.example", 5432, &self.attempt).unwrap_or_else(|error| {
                 panic!(
@@ -1379,10 +1392,7 @@ mod lifecycle_tests {
 
         let fixture = Fixture::new("hang");
         let watch = fixture.attempt.observe_cleanup();
-        let worker = {
-            let (config, attempt) = (fixture.config.clone(), fixture.attempt.clone());
-            thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
-        };
+        let worker = fixture.open_on_thread(&fixture.attempt);
         thread::sleep(Duration::from_millis(200));
         fixture.attempt.cancel();
         assert!(worker.join().unwrap().is_err());
@@ -1417,10 +1427,7 @@ mod lifecycle_tests {
         );
         fixture.config.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
         let attempt = Attempt::new();
-        let worker = {
-            let (config, attempt) = (fixture.config.clone(), attempt.clone());
-            thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
-        };
+        let worker = fixture.open_on_thread(&attempt);
         // Cancel mid-startup: once the fake plugin has bound, never before.
         let log = fixture.root.join("test.log");
         let deadline = Instant::now() + SETTLE;
