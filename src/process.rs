@@ -407,7 +407,12 @@ mod tests {
     #[test]
     fn an_owner_whose_file_was_replaced_still_starts_its_watchdog() {
         let copy = std::env::temp_dir().join(format!("ssm-tunnel-replaced-{}", std::process::id()));
-        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        {
+            // A process forked while the copy is open for writing keeps it
+            // open, and running the copy then fails with "Text file busy".
+            let _spawns = crate::sys::hold_spawns();
+            std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        }
         // The copy deletes itself before it spawns, as a package upgrade would.
         owner_shutdown_cleans_up_cli(&copy, "deleted");
         assert!(!copy.exists());
