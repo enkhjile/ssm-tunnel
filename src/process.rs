@@ -73,7 +73,7 @@ impl Process {
             })
             .collect::<Result<_, _>>()?;
         let payload = serde_json::to_string(&(program, args))?;
-        let mut helper = Command::new(std::env::current_exe()?);
+        let mut helper = Command::new(own_executable()?);
         for (key, value) in command.get_envs() {
             match value {
                 Some(value) => {
@@ -174,6 +174,16 @@ impl Process {
         (receive, exited)
     }
 }
+/// The file this process runs, to start again as its watchdog.
+fn own_executable() -> io::Result<std::path::PathBuf> {
+    // Once an upgrade replaces the file, `current_exe` names a path that is
+    // gone ("… (deleted)"), while /proc/self/exe still opens the running image.
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc/self/exe").exists() {
+        return Ok("/proc/self/exe".into());
+    }
+    std::env::current_exe()
+}
 impl Drop for Process {
     fn drop(&mut self) {
         self.stop();
@@ -200,8 +210,9 @@ impl Drop for Process {
 /// }
 /// ```
 ///
-/// The supervisor re-executes [`std::env::current_exe`] with a private
-/// environment variable set; in that copy this runs the watchdog and returns
+/// The supervisor re-executes this program (on Linux the running image, even
+/// after an upgrade replaced its file) with a private environment variable
+/// set; in that copy this runs the watchdog and returns
 /// its exit code. In every other process it returns `None` at once.
 ///
 /// Opening a tunnel or probing tools in a process where this never ran fails
@@ -346,7 +357,10 @@ static BEFORE_LIBTEST: extern "C" fn() = {
         if let Some(code) = dispatch_watchdog() {
             std::process::exit(code);
         }
-        if std::env::var_os("SSM_TUNNEL_TEST_OWNER").is_some() {
+        if let Ok(owner) = std::env::var("SSM_TUNNEL_TEST_OWNER") {
+            if owner == "deleted" {
+                std::fs::remove_file(std::env::current_exe().unwrap()).unwrap();
+            }
             let mut command = Command::new("/bin/sh");
             command
                 .args(["-c", "echo $$; exec sleep 60"])
@@ -386,10 +400,31 @@ mod tests {
     use std::sync::mpsc;
     #[test]
     fn owner_process_group_shutdown_still_cleans_up_cli() {
+        owner_shutdown_cleans_up_cli(&std::env::current_exe().unwrap(), "1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owner_whose_file_was_replaced_still_starts_its_watchdog() {
+        let copy = std::env::temp_dir().join(format!("ssm-tunnel-replaced-{}", std::process::id()));
+        {
+            // A process forked while the copy is open for writing keeps it
+            // open, and running the copy then fails with "Text file busy".
+            let _spawns = crate::sys::hold_spawns();
+            std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        }
+        // The copy deletes itself before it spawns, as a package upgrade would.
+        owner_shutdown_cleans_up_cli(&copy, "deleted");
+        assert!(!copy.exists());
+    }
+
+    /// Starts `program` as an owner that spawns a CLI under its watchdog,
+    /// ends the owner's whole process group, and checks the CLI went too.
+    fn owner_shutdown_cleans_up_cli(program: &std::path::Path, owner: &str) {
         use std::io::BufRead;
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(program);
         command
-            .env("SSM_TUNNEL_TEST_OWNER", "1")
+            .env("SSM_TUNNEL_TEST_OWNER", owner)
             .stdout(Stdio::piped());
         crate::sys::isolate(&mut command);
         let mut owner = crate::sys::spawn(&mut command).unwrap();

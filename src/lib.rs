@@ -1106,6 +1106,55 @@ mod tests {
         assert!(out.reason().contains("aws sso login"));
     }
     #[test]
+    fn each_startup_failure_gets_its_own_advice() {
+        for (line, advice) in [
+            (
+                "Error loading SSO Token: Token for default does not exist",
+                "aws sso login",
+            ),
+            // An SSO role name is not an SSO login problem.
+            (
+                "An error occurred (AccessDeniedException) when calling the StartSession operation: User: arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Dev_0123/alice is not authorized to perform: ssm:StartSession",
+                "Access denied",
+            ),
+            (
+                "An error occurred (TargetNotConnected) when calling the StartSession operation: i-0123456789abcdef0 is not connected.",
+                "target is not connected",
+            ),
+            (
+                "SessionManagerPlugin is not found. Please refer to SessionManager Documentation here: http://docs.aws.amazon.com/console/systems-manager/session-manager-plugin-not-found",
+                "plugin was not found",
+            ),
+            (
+                "The config profile (prod) could not be found",
+                "profile could not be loaded",
+            ),
+            (
+                "You must specify a region. You can also configure your region by running \"aws configure\".",
+                "Set an AWS region",
+            ),
+            (
+                "Unable to locate credentials. You can configure credentials by running \"aws configure\".",
+                "credentials are missing",
+            ),
+            (
+                "An error occurred (ExpiredTokenException) when calling the StartSession operation: The security token included in the request is expired",
+                "credentials are missing",
+            ),
+            (
+                "Connection to destination port failed, check SSM Agent logs.",
+                "could not reach the remote host",
+            ),
+        ] {
+            let message = diagnostic(line);
+            assert!(
+                message.is_some_and(|message| message.contains(advice)),
+                "{line}: {message:?}"
+            );
+        }
+        assert_eq!(diagnostic("Waiting for connections..."), None);
+    }
+    #[test]
     fn cancelled_attempt_spawns_nothing() {
         let attempt = Attempt::new();
         attempt.cancel();
