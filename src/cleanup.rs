@@ -277,9 +277,8 @@ pub(crate) fn terminate(config: &Config, session: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SETTLE;
     #[cfg(unix)]
-    use crate::write_script;
+    use crate::{SETTLE, write_script};
     fn config() -> Config {
         Config::new("i-0123456789abcdef0")
     }
