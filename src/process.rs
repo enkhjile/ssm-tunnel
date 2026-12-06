@@ -25,7 +25,6 @@ static DISPATCHED: AtomicBool = AtomicBool::new(false);
 pub(crate) struct NotDispatched;
 impl NotDispatched {
     pub(crate) const MESSAGE: &str = "this program does not call ssm_tunnel::dispatch_watchdog() at the start of main, so it cannot supervise the AWS CLI";
-    /// Whether `error` is this refusal.
     pub(crate) fn is(error: &io::Error) -> bool {
         error.get_ref().is_some_and(|inner| inner.is::<Self>())
     }
@@ -37,7 +36,7 @@ impl fmt::Display for NotDispatched {
 }
 impl std::error::Error for NotDispatched {}
 
-fn dispatched(dispatched: bool) -> io::Result<()> {
+fn ensure_dispatched(dispatched: bool) -> io::Result<()> {
     if dispatched {
         Ok(())
     } else {
@@ -59,7 +58,7 @@ pub(crate) struct Process {
 }
 impl Process {
     pub fn spawn(command: Command) -> io::Result<Self> {
-        dispatched(DISPATCHED.load(Ordering::Acquire))?;
+        ensure_dispatched(DISPATCHED.load(Ordering::Acquire))?;
         let program = command
             .get_program()
             .to_str()
@@ -362,8 +361,8 @@ static BEFORE_LIBTEST: extern "C" fn() = {
 mod hook_tests {
     #[test]
     fn spawning_without_the_hook_is_refused_with_a_reason() {
-        assert!(super::dispatched(true).is_ok());
-        let error = super::dispatched(false).unwrap_err();
+        assert!(super::ensure_dispatched(true).is_ok());
+        let error = super::ensure_dispatched(false).unwrap_err();
         assert!(error.to_string().contains("dispatch_watchdog"), "{error}");
     }
 }

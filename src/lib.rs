@@ -134,7 +134,7 @@ pub struct Attempt(Arc<AttemptState>);
 #[derive(Debug, Default)]
 struct AttemptState {
     state: AtomicU8,
-    cleanup: Arc<Slot>,
+    cleanup: Arc<ReportSlot>,
     /// The process of the tunnel being opened, for `cancel` to stop. Weak, so
     /// an attempt never keeps a dropped tunnel's process alive.
     tunnel: Mutex<Option<Weak<Mutex<process::Process>>>>,
@@ -206,7 +206,7 @@ impl Attempt {
     }
     fn register(&self, process: &Arc<Mutex<process::Process>>) -> Result<(), Error> {
         let mut tunnel = lock(&self.0.tunnel);
-        self.check()?;
+        self.ensure_not_cancelled()?;
         *tunnel = Some(Arc::downgrade(process));
         Ok(())
     }
@@ -231,7 +231,7 @@ impl Attempt {
             })
             .map_err(|_| Error::new(ErrorKind::Cancelled, "Connection cancelled."))
     }
-    fn check(&self) -> Result<(), Error> {
+    fn ensure_not_cancelled(&self) -> Result<(), Error> {
         if self.is_cancelled() {
             Err(Error::new(
                 ErrorKind::Cancelled,
@@ -275,19 +275,19 @@ impl Drop for AttemptGuard {
 }
 
 #[derive(Debug, Default)]
-struct Slot {
-    state: Mutex<SlotState>,
+struct ReportSlot {
+    state: Mutex<ReportState>,
     ready: Condvar,
 }
 #[derive(Debug, Default)]
-struct SlotState {
+struct ReportState {
     result: Option<Cleanup>,
     closed: bool,
     // Every pending watch of the attempt; the first to look takes the report.
     wakers: Vec<Waker>,
 }
-impl Slot {
-    fn update(&self, change: impl FnOnce(&mut SlotState)) {
+impl ReportSlot {
+    fn update(&self, change: impl FnOnce(&mut ReportState)) {
         let mut state = lock(&self.state);
         change(&mut state);
         let wakers = std::mem::take(&mut state.wakers);
@@ -302,7 +302,7 @@ impl Slot {
 /// Waits for an [`Attempt`]'s remote termination report: block on it, poll
 /// it, or `.await` it on any executor (it needs no runtime or reactor).
 #[derive(Debug)]
-pub struct CleanupWatch(Arc<Slot>);
+pub struct CleanupWatch(Arc<ReportSlot>);
 impl CleanupWatch {
     /// The report, if it has arrived.
     pub fn try_take(&self) -> Option<Cleanup> {
@@ -468,7 +468,6 @@ fn arguments(config: &Config, host: &str, port: u16) -> Result<Vec<String>, Erro
     Ok(args)
 }
 
-/// `--profile` and `--region`, for those that are set.
 fn profile_and_region(config: &Config) -> impl Iterator<Item = String> + '_ {
     [("--profile", &config.profile), ("--region", &config.region)]
         .into_iter()
@@ -717,7 +716,7 @@ impl Tunnel {
         // no report can come, and a waiting watch is told so.
         attempt.claim()?;
         let mut process = attempt
-            .check()
+            .ensure_not_cancelled()
             .and_then(|()| arguments(config, host, port))
             .and_then(|args| command(config, &args))
             .and_then(|command| {
@@ -737,7 +736,7 @@ impl Tunnel {
         // Cancelled already: dropping `tunnel` stops it and reports cleanup.
         attempt.register(&tunnel.process)?;
         loop {
-            attempt.check()?;
+            attempt.ensure_not_cancelled()?;
             let running = lock(&tunnel.process).running();
             let (port, closed, reason) = {
                 let out = lock(&tunnel.output);
@@ -750,7 +749,7 @@ impl Tunnel {
                 ));
             }
             if let Some(port) = port {
-                attempt.check()?;
+                attempt.ensure_not_cancelled()?;
                 tunnel.local.set_port(port);
                 return Ok(tunnel);
             }
@@ -769,7 +768,7 @@ impl Tunnel {
     /// The loopback address to connect to, while the forwarding process lives
     /// and the attempt is not cancelled. Check before every new socket.
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
-        self.attempt.check()?;
+        self.attempt.ensure_not_cancelled()?;
         let running = lock(&self.process).running();
         let output = lock(&self.output);
         if running && !output.closed {

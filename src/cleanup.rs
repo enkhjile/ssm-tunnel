@@ -79,8 +79,9 @@ impl Cleanup {
     /// region, through the CLI's normal credential chain. Blocks for at most
     /// about four seconds. Does not update `self`.
     ///
-    /// In a process that never ran [`dispatch_watchdog`](crate::dispatch_watchdog) nothing can be
-    /// started, so this returns [`Outcome::Unconfirmed`].
+    /// In a process that never ran
+    /// [`dispatch_watchdog`](crate::dispatch_watchdog) nothing can be started,
+    /// so this returns [`Outcome::Unconfirmed`].
     pub fn retry(&self) -> Outcome {
         match &self.session {
             Some(session) => terminate(&self.config, session),

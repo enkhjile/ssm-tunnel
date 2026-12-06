@@ -6,7 +6,6 @@ use std::{
     sync::Mutex,
 };
 
-/// Held across every spawn that goes through [`spawn`].
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Starts `command`, never at the same moment as another spawn made through
