@@ -168,12 +168,12 @@ impl Attempt {
         Self::default()
     }
     /// Stops startup, or closes a tunnel that is ready but not yet finished:
-    /// its processes are told to stop before this returns. Does nothing once
+    /// its processes are told to stop before this returns, waiting for one
+    /// that is being started at that moment. Does nothing once
     /// [`Attempt::finish`] has succeeded.
     pub fn cancel(&self) {
         let registered = {
-            // The same lock `register` checks under, so a tunnel is either
-            // stopped here or refused there.
+            // The lock `spawn` holds while it starts a process.
             let mut tunnel = lock(&self.0.tunnel);
             if self
                 .0
@@ -204,11 +204,18 @@ impl Attempt {
             Ok(())
         }
     }
-    fn register(&self, process: &Arc<Mutex<process::Process>>) -> Result<(), Error> {
+    /// Starts the tunnel's process and records it for `cancel`, under the
+    /// lock `cancel` takes: a cancel that comes first leaves nothing started,
+    /// and one that comes later finds the process to stop.
+    fn spawn(&self, command: Command) -> Result<Arc<Mutex<process::Process>>, Error> {
         let mut tunnel = lock(&self.0.tunnel);
         self.ensure_not_cancelled()?;
-        *tunnel = Some(Arc::downgrade(process));
-        Ok(())
+        let process = process::Process::spawn(command).map_err(|e| {
+            Error::new(ErrorKind::Spawn, format!("Could not start SSM tunnel: {e}"))
+        })?;
+        let process = Arc::new(Mutex::new(process));
+        *tunnel = Some(Arc::downgrade(&process));
+        Ok(process)
     }
     /// Whether [`Attempt::cancel`] won before the attempt finished.
     pub fn is_cancelled(&self) -> bool {
@@ -728,26 +735,22 @@ impl Tunnel {
         // Claimed first: once this call owns the attempt and starts nothing,
         // no report can come, and a waiting watch is told so.
         attempt.claim()?;
-        let mut process = attempt
+        let process = attempt
             .ensure_not_cancelled()
             .and_then(|()| arguments(config, host, port))
             .and_then(|args| command(config, &args))
-            .and_then(|command| {
-                process::Process::spawn(command).map_err(|e| {
-                    Error::new(ErrorKind::Spawn, format!("Could not start SSM tunnel: {e}"))
-                })
-            })
+            .and_then(|command| attempt.spawn(command))
             .inspect_err(|_| attempt.0.no_report())?;
-        let output = capture_output(&mut process);
+        let output = capture_output(&mut lock(&process));
+        // From here, dropping `tunnel` (on cancellation too) stops it and
+        // reports cleanup.
         let mut tunnel = Self {
             local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            process: Arc::new(Mutex::new(process)),
+            process,
             output,
             config: config.clone(),
             attempt: attempt.clone(),
         };
-        // Cancelled already: dropping `tunnel` stops it and reports cleanup.
-        attempt.register(&tunnel.process)?;
         loop {
             attempt.ensure_not_cancelled()?;
             let running = lock(&tunnel.process).running();
@@ -1230,6 +1233,14 @@ mod lifecycle_tests {
             let (config, attempt) = (self.config.clone(), attempt.clone());
             thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
         }
+        fn wait_until_bound(&self) {
+            let log = self.root.join("test.log");
+            let deadline = Instant::now() + SETTLE;
+            while !fs::read_to_string(&log).is_ok_and(|log| log.contains(" bound ")) {
+                assert!(Instant::now() < deadline, "the fake plugin never started");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         fn open(&self) -> Tunnel {
             Tunnel::open(&self.config, "db.example", 5432, &self.attempt).unwrap_or_else(|error| {
                 panic!(
@@ -1446,12 +1457,44 @@ mod lifecycle_tests {
         let fixture = Fixture::new("hang");
         let watch = fixture.attempt.observe_cleanup();
         let worker = fixture.open_on_thread(&fixture.attempt);
-        thread::sleep(Duration::from_millis(200));
+        // Once the fake plugin has bound, the tunnel is registered: only
+        // then does this cancel stop a started process.
+        fixture.wait_until_bound();
         fixture.attempt.cancel();
         assert!(worker.join().unwrap().is_err());
         assert_eq!(cleanup_result(watch).outcome, Outcome::MissingId);
     }
 
+    #[test]
+    fn cancel_during_a_spawn_stops_the_process_before_returning() {
+        let attempt = Attempt::new();
+        // Holding every spawn makes the attempt's own spawn wait inside it.
+        let spawns = sys::hold_spawns();
+        let spawning = {
+            let attempt = attempt.clone();
+            thread::spawn(move || {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "exec sleep 60"]);
+                attempt.spawn(command)
+            })
+        };
+        let deadline = Instant::now() + SETTLE;
+        while attempt.0.tunnel.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "the spawn never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let cancelling = {
+            let attempt = attempt.clone();
+            thread::spawn(move || attempt.cancel())
+        };
+        drop(spawns);
+        cancelling.join().unwrap();
+        let process = spawning.join().unwrap().unwrap();
+        assert!(
+            lock(&process).stopped(),
+            "cancel returned before stopping it"
+        );
+    }
     #[test]
     fn plugin_exit_is_not_a_live_tunnel() {
         let fixture = Fixture::new("exit");
@@ -1482,12 +1525,7 @@ mod lifecycle_tests {
         let attempt = Attempt::new();
         let worker = fixture.open_on_thread(&attempt);
         // Cancel mid-startup: once the fake plugin has bound, never before.
-        let log = fixture.root.join("test.log");
-        let deadline = Instant::now() + SETTLE;
-        while !fs::read_to_string(&log).is_ok_and(|log| log.contains(" bound ")) {
-            assert!(Instant::now() < deadline, "the fake plugin never started");
-            thread::sleep(Duration::from_millis(20));
-        }
+        fixture.wait_until_bound();
         attempt.cancel();
         let error = worker.join().unwrap().err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Cancelled);

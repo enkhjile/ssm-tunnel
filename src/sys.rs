@@ -1,5 +1,7 @@
 //! Low-level process helpers for the watchdog: serialized spawning, safe
 //! diagnostic text, signal reset on Unix and a kill-on-close job on Windows.
+#[cfg(all(test, unix, any(target_os = "macos", target_env = "gnu")))]
+use std::sync::MutexGuard;
 use std::{
     io,
     process::{Child, Command},
@@ -20,6 +22,13 @@ static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
     let _guard = crate::lock(&SPAWN_LOCK);
     command.spawn()
+}
+
+/// Holds every spawn made through [`spawn`] until dropped, so a test can stop
+/// one partway.
+#[cfg(all(test, unix, any(target_os = "macos", target_env = "gnu")))]
+pub(crate) fn hold_spawns() -> MutexGuard<'static, ()> {
+    crate::lock(&SPAWN_LOCK)
 }
 
 /// Where [`printable`] is inside an ANSI escape sequence.
