@@ -1,12 +1,13 @@
-//! Low-level process helpers for the watchdog: serialized spawning, safe
-//! diagnostic text, signal reset on Unix and a kill-on-close job on Windows.
+//! Low-level process helpers for the watchdog: serialized spawning, signal
+//! reset on Unix and a kill-on-close job on Windows.
+#[cfg(all(test, unix, any(target_os = "macos", target_env = "gnu")))]
+use std::sync::MutexGuard;
 use std::{
     io,
     process::{Child, Command},
     sync::Mutex,
 };
 
-/// Held across every spawn that goes through [`spawn`].
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Starts `command`, never at the same moment as another spawn made through
@@ -23,38 +24,11 @@ pub fn spawn(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
-/// Where [`printable`] is inside an ANSI escape sequence.
-#[derive(Clone, Copy)]
-enum Escape {
-    Outside,
-    /// Just read ESC.
-    Started,
-    /// Inside a control sequence (ESC `[`), until its final byte.
-    Sequence,
-}
-
-/// `line` with ANSI escape sequences and other control characters removed,
-/// trimmed: safe to show or log.
-pub(crate) fn printable(line: &str) -> String {
-    let mut text = String::with_capacity(line.len());
-    let mut escape = Escape::Outside;
-    for char in line.chars() {
-        escape = match escape {
-            Escape::Outside if char == '\x1b' => Escape::Started,
-            Escape::Outside => {
-                if !char.is_control() {
-                    text.push(char);
-                }
-                Escape::Outside
-            }
-            // ESC followed by anything but `[` is a two-character sequence.
-            Escape::Started if char == '[' => Escape::Sequence,
-            Escape::Started => Escape::Outside,
-            Escape::Sequence if ('@'..='~').contains(&char) => Escape::Outside,
-            Escape::Sequence => Escape::Sequence,
-        };
-    }
-    text.trim().to_owned()
+/// Holds every spawn made through [`spawn`] until dropped, so a test can stop
+/// one partway.
+#[cfg(all(test, unix, any(target_os = "macos", target_env = "gnu")))]
+pub(crate) fn hold_spawns() -> MutexGuard<'static, ()> {
+    crate::lock(&SPAWN_LOCK)
 }
 
 /// Starts `command`'s child apart from its parent: in its own process group

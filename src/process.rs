@@ -1,17 +1,19 @@
 //! A small re-exec watchdog: its stdin belongs only to the app. EOF ends the
 //! entire CLI process group, including the plugin, even after an app crash.
 #[cfg(any(unix, test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     collections::VecDeque,
     fmt,
     io::{self, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
+    time::Instant,
 };
 pub(crate) const COMMAND: &str = "SSM_TUNNEL_WATCHDOG";
 /// Set once `dispatch_watchdog` has run in this process and found it is not
@@ -24,7 +26,6 @@ static DISPATCHED: AtomicBool = AtomicBool::new(false);
 pub(crate) struct NotDispatched;
 impl NotDispatched {
     pub(crate) const MESSAGE: &str = "this program does not call ssm_tunnel::dispatch_watchdog() at the start of main, so it cannot supervise the AWS CLI";
-    /// Whether `error` is this refusal.
     pub(crate) fn is(error: &io::Error) -> bool {
         error.get_ref().is_some_and(|inner| inner.is::<Self>())
     }
@@ -36,7 +37,7 @@ impl fmt::Display for NotDispatched {
 }
 impl std::error::Error for NotDispatched {}
 
-fn dispatched(dispatched: bool) -> io::Result<()> {
+fn ensure_dispatched(dispatched: bool) -> io::Result<()> {
     if dispatched {
         Ok(())
     } else {
@@ -44,12 +45,22 @@ fn dispatched(dispatched: bool) -> io::Result<()> {
     }
 }
 
+/// One of a child's two output streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pipe {
+    Stdout,
+    Stderr,
+}
+
+/// Each pipe's output, as [`Process::read_capped`] sends it.
+pub(crate) type PipeOutputs = mpsc::Receiver<(Pipe, io::Result<Vec<u8>>)>;
+
 pub(crate) struct Process {
     pub child: Option<Child>,
 }
 impl Process {
     pub fn spawn(command: Command) -> io::Result<Self> {
-        dispatched(DISPATCHED.load(Ordering::Acquire))?;
+        ensure_dispatched(DISPATCHED.load(Ordering::Acquire))?;
         let program = command
             .get_program()
             .to_str()
@@ -62,7 +73,7 @@ impl Process {
             })
             .collect::<Result<_, _>>()?;
         let payload = serde_json::to_string(&(program, args))?;
-        let mut helper = Command::new(std::env::current_exe()?);
+        let mut helper = Command::new(own_executable()?);
         for (key, value) in command.get_envs() {
             match value {
                 Some(value) => {
@@ -93,12 +104,85 @@ impl Process {
             drop(child.stdin.take());
         }
     }
-    pub fn running(&mut self) -> bool {
-        matches!(
-            self.child.as_mut().expect("live child").try_wait(),
-            Ok(None)
-        )
+    /// Whether its owner told it to stop, rather than it ending on its own:
+    /// `stop` is all that closes the watchdog's stdin.
+    pub fn stopped(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|child| child.stdin.is_none())
     }
+    pub fn running(&mut self) -> bool {
+        matches!(self.try_wait(), Ok(None))
+    }
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.as_mut().expect("live child").try_wait()
+    }
+    /// The watchdog's stdout and stderr. They can be taken only once.
+    pub fn take_pipes(&mut self) -> [(Pipe, Box<dyn Read + Send>); 2] {
+        let child = self.child.as_mut().expect("live child");
+        [
+            (
+                Pipe::Stdout,
+                Box::new(child.stdout.take().expect("stdout piped")),
+            ),
+            (
+                Pipe::Stderr,
+                Box::new(child.stderr.take().expect("stderr piped")),
+            ),
+        ]
+    }
+    /// Reads both pipes to their end, each on a thread of its own, and sends
+    /// what each held. At most one byte past [`crate::OUTPUT_LIMIT`] is kept,
+    /// so oversized output can still be told apart, but every byte is read:
+    /// a full pipe would block the CLI before it exits. Also returns when the
+    /// watchdog's exit marker first appeared on stdout.
+    pub fn read_capped(&mut self) -> (PipeOutputs, Arc<OnceLock<Instant>>) {
+        let (send, receive) = mpsc::channel();
+        let exited = Arc::new(OnceLock::new());
+        for (pipe, mut reader) in self.take_pipes() {
+            let send = send.clone();
+            let exited = (pipe == Pipe::Stdout).then(|| exited.clone());
+            thread::spawn(move || {
+                let marker = crate::EXITED.as_bytes();
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 1024];
+                let result = loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break Ok(bytes),
+                        Ok(count) => {
+                            // Only the new bytes, and the end of the old ones a
+                            // marker could straddle, need searching.
+                            let fresh = bytes.len().saturating_sub(marker.len() - 1);
+                            let room = (crate::OUTPUT_LIMIT + 1).saturating_sub(bytes.len());
+                            bytes.extend_from_slice(&buffer[..count.min(room)]);
+                            if let Some(exited) = &exited
+                                && exited.get().is_none()
+                                && bytes[fresh..]
+                                    .windows(marker.len())
+                                    .any(|part| part == marker)
+                            {
+                                let _ = exited.set(Instant::now());
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Err(error),
+                    }
+                };
+                let _ = send.send((pipe, result));
+            });
+        }
+        (receive, exited)
+    }
+}
+/// The file this process runs, to start again as its watchdog.
+fn own_executable() -> io::Result<std::path::PathBuf> {
+    // Once an upgrade replaces the file, `current_exe` names a path that is
+    // gone ("… (deleted)"), while /proc/self/exe still opens the running image.
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc/self/exe").exists() {
+        return Ok("/proc/self/exe".into());
+    }
+    std::env::current_exe()
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -126,12 +210,15 @@ impl Drop for Process {
 /// }
 /// ```
 ///
-/// The supervisor re-executes [`std::env::current_exe`] with a private
-/// environment variable set; in that copy this runs the watchdog and returns
+/// The supervisor re-executes this program (on Linux the running image, even
+/// after an upgrade replaced its file) with a private environment variable
+/// set; in that copy this runs the watchdog and returns
 /// its exit code. In every other process it returns `None` at once.
 ///
 /// Opening a tunnel or probing tools in a process where this never ran fails
 /// with an error saying so, rather than starting a second copy of the program.
+/// [`Cleanup::retry`](crate::Cleanup::retry) there starts nothing and returns
+/// [`Outcome::Unconfirmed`](crate::Outcome::Unconfirmed).
 pub fn dispatch_watchdog() -> Option<i32> {
     let Ok(payload) = std::env::var(COMMAND) else {
         DISPATCHED.store(true, Ordering::Release);
@@ -270,7 +357,10 @@ static BEFORE_LIBTEST: extern "C" fn() = {
         if let Some(code) = dispatch_watchdog() {
             std::process::exit(code);
         }
-        if std::env::var_os("SSM_TUNNEL_TEST_OWNER").is_some() {
+        if let Ok(owner) = std::env::var("SSM_TUNNEL_TEST_OWNER") {
+            if owner == "deleted" {
+                std::fs::remove_file(std::env::current_exe().unwrap()).unwrap();
+            }
             let mut command = Command::new("/bin/sh");
             command
                 .args(["-c", "echo $$; exec sleep 60"])
@@ -298,8 +388,8 @@ static BEFORE_LIBTEST: extern "C" fn() = {
 mod hook_tests {
     #[test]
     fn spawning_without_the_hook_is_refused_with_a_reason() {
-        assert!(super::dispatched(true).is_ok());
-        let error = super::dispatched(false).unwrap_err();
+        assert!(super::ensure_dispatched(true).is_ok());
+        let error = super::ensure_dispatched(false).unwrap_err();
         assert!(error.to_string().contains("dispatch_watchdog"), "{error}");
     }
 }
@@ -310,10 +400,31 @@ mod tests {
     use std::sync::mpsc;
     #[test]
     fn owner_process_group_shutdown_still_cleans_up_cli() {
+        owner_shutdown_cleans_up_cli(&std::env::current_exe().unwrap(), "1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owner_whose_file_was_replaced_still_starts_its_watchdog() {
+        let copy = std::env::temp_dir().join(format!("ssm-tunnel-replaced-{}", std::process::id()));
+        {
+            // A process forked while the copy is open for writing keeps it
+            // open, and running the copy then fails with "Text file busy".
+            let _spawns = crate::sys::hold_spawns();
+            std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        }
+        // The copy deletes itself before it spawns, as a package upgrade would.
+        owner_shutdown_cleans_up_cli(&copy, "deleted");
+        assert!(!copy.exists());
+    }
+
+    /// Starts `program` as an owner that spawns a CLI under its watchdog,
+    /// ends the owner's whole process group, and checks the CLI went too.
+    fn owner_shutdown_cleans_up_cli(program: &std::path::Path, owner: &str) {
         use std::io::BufRead;
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(program);
         command
-            .env("SSM_TUNNEL_TEST_OWNER", "1")
+            .env("SSM_TUNNEL_TEST_OWNER", owner)
             .stdout(Stdio::piped());
         crate::sys::isolate(&mut command);
         let mut owner = crate::sys::spawn(&mut command).unwrap();
