@@ -31,7 +31,6 @@ const DOCUMENT: &str = "AWS-StartPortForwardingSessionToRemoteHost";
 pub(crate) const EXITED: &str = "SSM_TUNNEL_CHILD_EXITED";
 /// The most CLI output kept for classifying a short command's result.
 pub(crate) const OUTPUT_LIMIT: usize = 16 * 1024;
-const PLUGIN: &str = "session-manager-plugin";
 
 /// A panic on one reader thread must not make the tunnel unusable, and every
 /// value guarded here is consistent between statements, so poisoning is
@@ -46,13 +45,33 @@ pub(crate) fn without_exit_marker(text: &str) -> &str {
     text.strip_suffix(EXITED).unwrap_or(text).trim()
 }
 
-/// `name` as an executable's file name on this platform.
-fn file_name(name: &str) -> String {
-    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+/// One of the two AWS tools a tunnel runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tool {
+    Aws,
+    Plugin,
 }
-/// Whether `path` names the Session Manager plugin's executable.
-fn names_plugin(path: &Path) -> bool {
-    path.file_name() == Some(std::ffi::OsStr::new(&file_name(PLUGIN)))
+impl Tool {
+    /// The executable's name, without the platform's suffix.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Aws => "aws",
+            Self::Plugin => "session-manager-plugin",
+        }
+    }
+    /// What a user calls it.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Aws => "AWS CLI",
+            Self::Plugin => "Session Manager plugin",
+        }
+    }
+    fn file_name(self) -> String {
+        format!("{}{}", self.name(), std::env::consts::EXE_SUFFIX)
+    }
+    fn is_named_by(self, path: &Path) -> bool {
+        path.file_name() == Some(std::ffi::OsStr::new(&self.file_name()))
+    }
 }
 
 /// Why a tunnel could not be opened or used.
@@ -437,18 +456,21 @@ impl Config {
         }) {
             return invalid("SSM target must be a managed instance ID (i-… or mi-…).".into());
         }
-        for (label, path) in [
-            ("AWS CLI", &self.aws_cli),
-            ("Session Manager plugin", &self.session_manager_plugin),
+        for (tool, path) in [
+            (Tool::Aws, &self.aws_cli),
+            (Tool::Plugin, &self.session_manager_plugin),
         ] {
             if path.as_ref().is_some_and(|p| !p.is_absolute()) {
-                return invalid(format!("{label} path must be absolute."));
+                return invalid(format!("{} path must be absolute.", tool.label()));
             }
         }
         if let Some(path) = &self.session_manager_plugin
-            && !names_plugin(path)
+            && !Tool::Plugin.is_named_by(path)
         {
-            return invalid(format!("Plugin path must name {}.", file_name(PLUGIN)));
+            return invalid(format!(
+                "Plugin path must name {}.",
+                Tool::Plugin.file_name()
+            ));
         }
         for value in [&self.profile, &self.region].into_iter().flatten() {
             if value.is_empty() || value.chars().any(char::is_control) {
@@ -508,11 +530,11 @@ fn aws_command(path: &Path) -> Command {
     command
 }
 
-fn executable(explicit: Option<&Path>, name: &str) -> Result<PathBuf, Error> {
+fn executable(explicit: Option<&Path>, tool: Tool) -> Result<PathBuf, Error> {
     let found = if let Some(path) = explicit {
         Some(path.to_owned()).filter(|p| p.is_file())
     } else {
-        let file = file_name(name);
+        let file = tool.file_name();
         std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)
                 .filter(|p| p.is_absolute())
@@ -520,7 +542,7 @@ fn executable(explicit: Option<&Path>, name: &str) -> Result<PathBuf, Error> {
                 .find(|p| p.is_file())
         })
     };
-    found.ok_or_else(|| Error::new(ErrorKind::ToolNotFound, format!("Could not find {name}. Install it or set its absolute path; a desktop app's PATH can differ from a terminal's.")))
+    found.ok_or_else(|| Error::new(ErrorKind::ToolNotFound, format!("Could not find {}. Install it or set its absolute path; a desktop app's PATH can differ from a terminal's.", tool.name())))
 }
 #[cfg(any(windows, test))]
 fn windows_plugin_lookup(aws: &Path, plugin: &Path) -> Result<(), Error> {
@@ -531,7 +553,9 @@ fn windows_plugin_lookup(aws: &Path, plugin: &Path) -> Result<(), Error> {
     let shadow = aws
         .parent()
         .ok_or_else(|| invalid("AWS CLI path has no parent directory.".into()))?
-        .join("session-manager-plugin.exe");
+        // Always the Windows name: this models CreateProcess's search, and its
+        // test runs on every platform.
+        .join(format!("{}.exe", Tool::Plugin.name()));
     if shadow.exists() {
         let actual = std::fs::canonicalize(shadow).map_err(|e| invalid(e.to_string()))?;
         let selected = std::fs::canonicalize(plugin).map_err(|e| invalid(e.to_string()))?;
@@ -543,8 +567,8 @@ fn windows_plugin_lookup(aws: &Path, plugin: &Path) -> Result<(), Error> {
 }
 
 fn command(config: &Config, args: &[String]) -> Result<Command, Error> {
-    let aws = executable(config.aws_cli.as_deref(), "aws")?;
-    let plugin = executable(config.session_manager_plugin.as_deref(), PLUGIN)?;
+    let aws = executable(config.aws_cli.as_deref(), Tool::Aws)?;
+    let plugin = executable(config.session_manager_plugin.as_deref(), Tool::Plugin)?;
     let mut paths = vec![
         plugin
             .parent()
@@ -572,7 +596,7 @@ fn cleanup_command(config: &Config, args: &[String]) -> Result<Command, Error> {
     let mut command = match command(config, args) {
         Ok(command) => command,
         Err(_) => {
-            let mut command = aws_command(&executable(config.aws_cli.as_deref(), "aws")?);
+            let mut command = aws_command(&executable(config.aws_cli.as_deref(), Tool::Aws)?);
             command.args(args);
             command
         }
@@ -1468,7 +1492,7 @@ mod lifecycle_tests {
                     "#!/bin/sh\nif [ \"$2\" = terminate-session ]; then exit 0; fi\nexport SSM_TUNNEL_TEST_ROLE=cli SSM_TUNNEL_TEST_BEHAVIOR={behavior}\nexport SSM_TUNNEL_TEST_LOG='{log}'\nexec '{quoted}'\n"
                 ),
             );
-            let plugin = root.join(PLUGIN);
+            let plugin = root.join(Tool::Plugin.name());
             write_script(&plugin, "#!/bin/sh\nexit 0\n");
             Self {
                 root,
