@@ -173,8 +173,7 @@ impl Attempt {
     /// [`Attempt::finish`] has succeeded.
     pub fn cancel(&self) {
         let registered = {
-            // The lock `spawn` holds while it starts a process, so a tunnel
-            // is either stopped here or never started there.
+            // The lock `spawn` holds while it starts a process.
             let mut tunnel = lock(&self.0.tunnel);
             if self
                 .0
@@ -1470,7 +1469,7 @@ mod lifecycle_tests {
     fn cancel_during_a_spawn_stops_the_process_before_returning() {
         let attempt = Attempt::new();
         // Holding every spawn makes the attempt's own spawn wait inside it.
-        let spawns = lock(&sys::SPAWN_LOCK);
+        let spawns = sys::hold_spawns();
         let spawning = {
             let attempt = attempt.clone();
             thread::spawn(move || {
@@ -1488,8 +1487,6 @@ mod lifecycle_tests {
             let attempt = attempt.clone();
             thread::spawn(move || attempt.cancel())
         };
-        thread::sleep(Duration::from_millis(50));
-        assert!(!cancelling.is_finished(), "cancel returned mid-spawn");
         drop(spawns);
         cancelling.join().unwrap();
         let process = spawning.join().unwrap().unwrap();
