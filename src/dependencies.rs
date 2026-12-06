@@ -3,9 +3,7 @@
 //! descendants end with the probe or with its owner.
 use crate::{OUTPUT_LIMIT, PLUGIN};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
-    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -84,29 +82,11 @@ fn probe(path: &Path, name: &str, timeout: Duration) -> Result<bool, &'static st
             "Could not start. Check executable permissions and installation."
         }
     })?;
-    let child = process.child.as_mut().expect("live probe");
-    let (send, receive) = mpsc::channel();
-    for mut output in [
-        Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
-        Box::new(child.stderr.take().unwrap()),
-    ] {
-        let send = send.clone();
-        thread::spawn(move || {
-            // Bound retained output, but keep draining so a noisy tool cannot
-            // block on a full pipe. The caller's deadline also covers EOF.
-            let mut bytes = Vec::new();
-            let result = output
-                .by_ref()
-                .take(OUTPUT_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)
-                .and_then(|_| std::io::copy(&mut output, &mut std::io::sink()));
-            let _ = send.send(result.map(|_| bytes));
-        });
-    }
-    drop(send);
+    // The deadline below also covers reaching the pipes' end.
+    let receive = process.read_capped(|_| {});
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
+        match process.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return Err(
@@ -115,10 +95,10 @@ fn probe(path: &Path, name: &str, timeout: Duration) -> Result<bool, &'static st
                 }
                 let mut recognized = false;
                 for _ in 0..2 {
-                    let bytes = receive
+                    let (_, bytes) = receive
                         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .map_err(|_| "Version check timed out while reading output.")?
-                        .map_err(|_| "Could not read executable version output.")?;
+                        .map_err(|_| "Version check timed out while reading output.")?;
+                    let bytes = bytes.map_err(|_| "Could not read executable version output.")?;
                     if bytes.len() > OUTPUT_LIMIT {
                         return Err("Version output was too large. Choose the correct executable.");
                     }

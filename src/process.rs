@@ -6,10 +6,11 @@ use std::{
     collections::VecDeque,
     fmt,
     io::{self, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
 };
@@ -42,6 +43,13 @@ fn dispatched(dispatched: bool) -> io::Result<()> {
     } else {
         Err(io::Error::other(NotDispatched))
     }
+}
+
+/// One of a child's two output streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pipe {
+    Stdout,
+    Stderr,
 }
 
 pub(crate) struct Process {
@@ -98,10 +106,60 @@ impl Process {
         }
     }
     pub fn running(&mut self) -> bool {
-        matches!(
-            self.child.as_mut().expect("live child").try_wait(),
-            Ok(None)
-        )
+        matches!(self.try_wait(), Ok(None))
+    }
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.as_mut().expect("live child").try_wait()
+    }
+    /// The watchdog's stdout and stderr. They can be taken only once.
+    pub fn take_pipes(&mut self) -> [(Pipe, Box<dyn Read + Send>); 2] {
+        let child = self.child.as_mut().expect("live child");
+        [
+            (
+                Pipe::Stdout,
+                Box::new(child.stdout.take().expect("stdout piped")),
+            ),
+            (
+                Pipe::Stderr,
+                Box::new(child.stderr.take().expect("stderr piped")),
+            ),
+        ]
+    }
+    /// Reads both pipes to their end, each on a thread of its own, and sends
+    /// what each held. At most one byte past [`crate::OUTPUT_LIMIT`] is kept,
+    /// so oversized output can still be told apart, but every byte is read:
+    /// a full pipe would block the CLI before it exits. `on_stdout` sees
+    /// stdout's kept bytes after every read.
+    pub fn read_capped(
+        &mut self,
+        on_stdout: impl FnMut(&[u8]) + Send + 'static,
+    ) -> mpsc::Receiver<(Pipe, io::Result<Vec<u8>>)> {
+        let (send, receive) = mpsc::channel();
+        let mut on_stdout = Some(on_stdout);
+        for (pipe, mut reader) in self.take_pipes() {
+            let send = send.clone();
+            let mut on_read = on_stdout.take().filter(|_| pipe == Pipe::Stdout);
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 1024];
+                let result = loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break Ok(bytes),
+                        Ok(count) => {
+                            let room = (crate::OUTPUT_LIMIT + 1).saturating_sub(bytes.len());
+                            bytes.extend_from_slice(&buffer[..count.min(room)]);
+                            if let Some(on_read) = &mut on_read {
+                                on_read(&bytes);
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Err(error),
+                    }
+                };
+                let _ = send.send((pipe, result));
+            });
+        }
+        receive
     }
 }
 impl Drop for Process {

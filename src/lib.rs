@@ -7,7 +7,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
-    process::{Child, Command},
+    process::Command,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU8, Ordering},
@@ -21,6 +21,7 @@ pub mod dependencies;
 mod process;
 mod sys;
 pub use cleanup::Outcome;
+use process::Pipe;
 pub use process::dispatch_watchdog;
 pub use sys::spawn;
 
@@ -590,8 +591,9 @@ struct Output {
     stdout_done: bool,
 }
 impl Output {
-    fn line(&mut self, line: &str, stdout: bool) {
+    fn line(&mut self, line: &str, pipe: Pipe) {
         let line = sys::printable(line);
+        let stdout = pipe == Pipe::Stdout;
         if stdout
             && let Some(session) = line.strip_prefix("Starting session with SessionId: ")
             && valid_session_id(session)
@@ -672,24 +674,17 @@ fn diagnostic(line: &str) -> Option<&'static str> {
 }
 // Both long-lived sessions and best-effort cleanup must drain both pipes:
 // an unread pipe can block the CLI before it exits.
-fn capture_output(child: &mut Child) -> Arc<Mutex<Output>> {
+fn capture_output(process: &mut process::Process) -> Arc<Mutex<Output>> {
     let output = Arc::new(Mutex::new(Output::default()));
-    drain(
-        child.stdout.take().expect("stdout piped"),
-        output.clone(),
-        true,
-    );
-    drain(
-        child.stderr.take().expect("stderr piped"),
-        output.clone(),
-        false,
-    );
+    for (pipe, reader) in process.take_pipes() {
+        drain(reader, output.clone(), pipe);
+    }
     output
 }
 
-fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, stdout: bool) {
+fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, pipe: Pipe) {
     thread::spawn(move || {
-        let emit = |line: &[u8]| lock(&output).line(&String::from_utf8_lossy(line), stdout);
+        let emit = |line: &[u8]| lock(&output).line(&String::from_utf8_lossy(line), pipe);
         let mut reader = reader;
         let mut bytes = [0; 1024];
         let mut line = Vec::new();
@@ -716,7 +711,7 @@ fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, stdout:
         if !oversized && !line.is_empty() {
             emit(&line);
         }
-        if stdout {
+        if pipe == Pipe::Stdout {
             lock(&output).stdout_done = true;
         }
     });
@@ -768,7 +763,7 @@ impl Tunnel {
                 })
             })
             .inspect_err(|_| attempt.0.no_report())?;
-        let output = capture_output(process.child.as_mut().unwrap());
+        let output = capture_output(&mut process);
         let mut tunnel = Self {
             local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             process: Arc::new(Mutex::new(process)),
@@ -869,54 +864,23 @@ fn run_cleanup(command: Command, session: &str, timeout: Duration) -> Outcome {
     let Ok(mut process) = process::Process::spawn(command) else {
         return Outcome::Unconfirmed;
     };
-    let child = process.child.as_mut().expect("cleanup child");
-    let (send, receive) = std::sync::mpsc::channel();
-    for (stdout, mut pipe) in [
-        (
-            true,
-            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-        ),
-        (
-            false,
-            Box::new(child.stderr.take().unwrap()) as Box<dyn Read + Send>,
-        ),
-    ] {
-        let send = send.clone();
+    let receive = {
         let exited = exited.clone();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut buffer = [0u8; 1024];
-            let result = loop {
-                match pipe.read(&mut buffer) {
-                    Ok(0) => break Ok(bytes),
-                    Ok(count) => {
-                        let keep = count.min((OUTPUT_LIMIT + 1).saturating_sub(bytes.len()));
-                        bytes.extend_from_slice(&buffer[..keep]);
-                        if stdout {
-                            let mut exited = lock(&exited);
-                            let marker = EXITED.as_bytes();
-                            if exited.is_none()
-                                && bytes.windows(marker.len()).any(|part| part == marker)
-                            {
-                                *exited = Some(Instant::now());
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => break Err(error),
-                }
-            };
-            let _ = send.send((stdout, result));
-        });
-    }
-    drop(send);
+        process.read_capped(move |stdout| {
+            let mut exited = lock(&exited);
+            let marker = EXITED.as_bytes();
+            if exited.is_none() && stdout.windows(marker.len()).any(|part| part == marker) {
+                *exited = Some(Instant::now());
+            }
+        })
+    };
     let success = loop {
         let (deadline, timeout_outcome) = cleanup_deadline(command_deadline, *lock(&exited));
         if Instant::now() >= deadline {
             process.stop();
             return timeout_outcome;
         }
-        match process.child.as_mut().unwrap().try_wait() {
+        match process.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(_) => return Outcome::Unconfirmed,
@@ -929,13 +893,8 @@ fn run_cleanup(command: Command, session: &str, timeout: Duration) -> Outcome {
             || cleanup_deadline(command_deadline, *lock(&exited)).0,
             |timeout| receive.recv_timeout(timeout),
         ) {
-            Some((is_stdout, Ok(bytes))) => {
-                if is_stdout {
-                    stdout = bytes;
-                } else {
-                    stderr = bytes;
-                }
-            }
+            Some((Pipe::Stdout, Ok(bytes))) => stdout = bytes,
+            Some((Pipe::Stderr, Ok(bytes))) => stderr = bytes,
             _ => return Outcome::Unconfirmed,
         }
     }
@@ -1028,7 +987,7 @@ mod tests {
             drain(
                 std::io::Cursor::new(b"Starting session with SessionId: late-session"),
                 pending,
-                true,
+                Pipe::Stdout,
             );
         });
         assert_eq!(
@@ -1044,7 +1003,7 @@ mod tests {
     #[test]
     fn cleanup_returns_on_stdout_eof_before_timeout() {
         let output = Arc::new(Mutex::new(Output::default()));
-        drain(std::io::empty(), output.clone(), true);
+        drain(std::io::empty(), output.clone(), Pipe::Stdout);
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
         assert_eq!(cleanup_session(&output, timeout), None);
@@ -1287,14 +1246,14 @@ mod tests {
     #[test]
     fn only_a_valid_stdout_bound_port_is_ready() {
         let mut out = Output::default();
-        out.line("Starting session with SessionId: user-123", true);
-        out.line("Port 15432 opened for sessionId user-123.", false);
-        out.line("Port 0 opened for sessionId user-123.", true);
-        out.line("Port 65536 opened for sessionId user-123.", true);
+        out.line("Starting session with SessionId: user-123", Pipe::Stdout);
+        out.line("Port 15432 opened for sessionId user-123.", Pipe::Stderr);
+        out.line("Port 0 opened for sessionId user-123.", Pipe::Stdout);
+        out.line("Port 65536 opened for sessionId user-123.", Pipe::Stdout);
         assert_eq!(out.port, None);
-        out.line("Port 15432 opened for sessionId user-123.", true);
+        out.line("Port 15432 opened for sessionId user-123.", Pipe::Stdout);
         assert_eq!(out.port, Some(15432));
-        out.line("Exiting session with sessionId: user-123.", true);
+        out.line("Exiting session with sessionId: user-123.", Pipe::Stdout);
         assert!(out.closed);
     }
     #[test]
@@ -1306,14 +1265,17 @@ mod tests {
             "Alice_1+=,.@-0123456789abcdef0",
         ] {
             let mut out = Output::default();
-            out.line(&format!("Starting session with SessionId: {session}"), true);
+            out.line(
+                &format!("Starting session with SessionId: {session}"),
+                Pipe::Stdout,
+            );
             assert_eq!(out.session.as_deref(), Some(session));
             assert_eq!(out.port, None);
             let mut out = Output::default();
             let ready = format!("Port 15432 opened for sessionId {session}.");
-            out.line(&ready, false);
+            out.line(&ready, Pipe::Stderr);
             assert_eq!(out.port, None);
-            out.line(&ready, true);
+            out.line(&ready, Pipe::Stdout);
             assert_eq!(out.port, Some(15432));
             assert_eq!(out.session.as_deref(), Some(session));
         }
@@ -1323,8 +1285,14 @@ mod tests {
     fn ssm_readiness_rejects_malformed_session_ids() {
         for session in ["", "alice db", "alice/db", "alice;db", "alice\"db"] {
             let mut out = Output::default();
-            out.line(&format!("Starting session with SessionId: {session}"), true);
-            out.line(&format!("Port 15432 opened for sessionId {session}."), true);
+            out.line(
+                &format!("Starting session with SessionId: {session}"),
+                Pipe::Stdout,
+            );
+            out.line(
+                &format!("Port 15432 opened for sessionId {session}."),
+                Pipe::Stdout,
+            );
             assert_eq!(out.session, None);
             assert_eq!(out.port, None);
         }
@@ -1334,8 +1302,11 @@ mod tests {
     #[test]
     fn watchdog_exit_invalidates_readiness_before_cleanup_finishes() {
         let mut out = Output::default();
-        out.line("Port 15432 opened for sessionId test-session.", true);
-        out.line(EXITED, true);
+        out.line(
+            "Port 15432 opened for sessionId test-session.",
+            Pipe::Stdout,
+        );
+        out.line(EXITED, Pipe::Stdout);
         assert!(out.closed);
     }
 
@@ -1344,10 +1315,10 @@ mod tests {
         let mut out = Output::default();
         out.line(
             "CalledProcessError: command ['plugin', 'SECRET_TOKEN'] failed",
-            false,
+            Pipe::Stderr,
         );
         assert!(!out.reason().contains("SECRET_TOKEN"));
-        out.line("Error loading SSO Token: expired", false);
+        out.line("Error loading SSO Token: expired", Pipe::Stderr);
         assert!(out.reason().contains("aws sso login"));
     }
     #[test]
@@ -1563,10 +1534,10 @@ mod lifecycle_tests {
         let receiver = fixture.attempt.observe_cleanup();
         drop(tunnel);
         // Reaching here before providing output proves local Drop did not wait.
-        output
-            .lock()
-            .unwrap()
-            .line("Starting session with SessionId: late-session", true);
+        output.lock().unwrap().line(
+            "Starting session with SessionId: late-session",
+            Pipe::Stdout,
+        );
         let result = cleanup_result(receiver);
         assert_eq!(result.outcome, Outcome::Confirmed);
         assert_eq!(result.session.as_deref(), Some("late-session"));
