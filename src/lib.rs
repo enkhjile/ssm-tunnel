@@ -7,7 +7,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
-    process::{Child, Command},
+    process::Command,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU8, Ordering},
@@ -20,7 +20,8 @@ mod cleanup;
 pub mod dependencies;
 mod process;
 mod sys;
-pub use cleanup::Outcome;
+pub use cleanup::{Cleanup, Outcome};
+use process::Pipe;
 pub use process::dispatch_watchdog;
 pub use sys::spawn;
 
@@ -30,7 +31,6 @@ const DOCUMENT: &str = "AWS-StartPortForwardingSessionToRemoteHost";
 pub(crate) const EXITED: &str = "SSM_TUNNEL_CHILD_EXITED";
 /// The most CLI output kept for classifying a short command's result.
 pub(crate) const OUTPUT_LIMIT: usize = 16 * 1024;
-const PLUGIN: &str = "session-manager-plugin";
 
 /// A panic on one reader thread must not make the tunnel unusable, and every
 /// value guarded here is consistent between statements, so poisoning is
@@ -45,13 +45,33 @@ pub(crate) fn without_exit_marker(text: &str) -> &str {
     text.strip_suffix(EXITED).unwrap_or(text).trim()
 }
 
-/// `name` as an executable's file name on this platform.
-fn file_name(name: &str) -> String {
-    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+/// One of the two AWS tools a tunnel runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tool {
+    Aws,
+    Plugin,
 }
-/// Whether `path` names the Session Manager plugin's executable.
-fn names_plugin(path: &Path) -> bool {
-    path.file_name() == Some(std::ffi::OsStr::new(&file_name(PLUGIN)))
+impl Tool {
+    /// The executable's name, without the platform's suffix.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Aws => "aws",
+            Self::Plugin => "session-manager-plugin",
+        }
+    }
+    /// What a user calls it.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Aws => "AWS CLI",
+            Self::Plugin => "Session Manager plugin",
+        }
+    }
+    fn file_name(self) -> String {
+        format!("{}{}", self.name(), std::env::consts::EXE_SUFFIX)
+    }
+    fn is_named_by(self, path: &Path) -> bool {
+        path.file_name() == Some(std::ffi::OsStr::new(&self.file_name()))
+    }
 }
 
 /// Why a tunnel could not be opened or used.
@@ -114,7 +134,7 @@ pub struct Attempt(Arc<AttemptState>);
 #[derive(Debug, Default)]
 struct AttemptState {
     state: AtomicU8,
-    cleanup: Arc<Slot>,
+    cleanup: Arc<ReportSlot>,
     /// The process of the tunnel being opened, for `cancel` to stop. Weak, so
     /// an attempt never keeps a dropped tunnel's process alive.
     tunnel: Mutex<Option<Weak<Mutex<process::Process>>>>,
@@ -186,7 +206,7 @@ impl Attempt {
     }
     fn register(&self, process: &Arc<Mutex<process::Process>>) -> Result<(), Error> {
         let mut tunnel = lock(&self.0.tunnel);
-        self.check()?;
+        self.ensure_not_cancelled()?;
         *tunnel = Some(Arc::downgrade(process));
         Ok(())
     }
@@ -211,7 +231,7 @@ impl Attempt {
             })
             .map_err(|_| Error::new(ErrorKind::Cancelled, "Connection cancelled."))
     }
-    fn check(&self) -> Result<(), Error> {
+    fn ensure_not_cancelled(&self) -> Result<(), Error> {
         if self.is_cancelled() {
             Err(Error::new(
                 ErrorKind::Cancelled,
@@ -230,8 +250,8 @@ impl Attempt {
     /// dropped after use, after a failed or cancelled startup, or before its
     /// session ID arrived. Resolves to `None` once no report can come:
     /// [`Tunnel::open`] failed before starting anything, the CLI ended on its
-    /// own without a session ID (AWS refused to start one), or every clone
-    /// of this attempt was dropped with no report waiting.
+    /// own without a session ID and said AWS refused to start one, or every
+    /// clone of this attempt was dropped with no report waiting.
     pub fn observe_cleanup(&self) -> CleanupWatch {
         CleanupWatch(self.0.cleanup.clone())
     }
@@ -255,19 +275,19 @@ impl Drop for AttemptGuard {
 }
 
 #[derive(Debug, Default)]
-struct Slot {
-    state: Mutex<SlotState>,
+struct ReportSlot {
+    state: Mutex<ReportState>,
     ready: Condvar,
 }
 #[derive(Debug, Default)]
-struct SlotState {
+struct ReportState {
     result: Option<Cleanup>,
     closed: bool,
     // Every pending watch of the attempt; the first to look takes the report.
     wakers: Vec<Waker>,
 }
-impl Slot {
-    fn update(&self, change: impl FnOnce(&mut SlotState)) {
+impl ReportSlot {
+    fn update(&self, change: impl FnOnce(&mut ReportState)) {
         let mut state = lock(&self.state);
         change(&mut state);
         let wakers = std::mem::take(&mut state.wakers);
@@ -282,7 +302,7 @@ impl Slot {
 /// Waits for an [`Attempt`]'s remote termination report: block on it, poll
 /// it, or `.await` it on any executor (it needs no runtime or reactor).
 #[derive(Debug)]
-pub struct CleanupWatch(Arc<Slot>);
+pub struct CleanupWatch(Arc<ReportSlot>);
 impl CleanupWatch {
     /// The report, if it has arrived.
     pub fn try_take(&self) -> Option<Cleanup> {
@@ -345,51 +365,6 @@ impl Future for CleanupWatch {
     }
 }
 
-/// A remote termination result, with what is needed to try again.
-///
-/// Profile and region are the configured settings, not a verified identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Cleanup {
-    /// How remote termination went.
-    pub outcome: Outcome,
-    /// The SSM session ID, if the CLI reported one.
-    pub session: Option<String>,
-    /// The configured AWS profile.
-    pub profile: Option<String>,
-    /// The configured AWS region.
-    pub region: Option<String>,
-    config: Config,
-}
-impl Cleanup {
-    /// A result for `session`, opened with `config`, that ended in `outcome`.
-    pub fn new(config: &Config, session: Option<String>, outcome: Outcome) -> Self {
-        Self {
-            outcome,
-            session,
-            profile: config.profile.clone(),
-            region: config.region.clone(),
-            config: config.clone(),
-        }
-    }
-    /// Whether [`Cleanup::retry`] can do anything: a session ID is known and
-    /// termination is not yet confirmed.
-    pub fn can_retry(&self) -> bool {
-        self.session.is_some() && !matches!(self.outcome, Outcome::Confirmed | Outcome::MissingId)
-    }
-    /// Runs `terminate-session` again with the original CLI, profile and
-    /// region, through the CLI's normal credential chain. Blocks for at most
-    /// about four seconds. Does not update `self`.
-    ///
-    /// In a process that never ran [`dispatch_watchdog`] nothing can be
-    /// started, so this returns [`Outcome::Unconfirmed`].
-    pub fn retry(&self) -> Outcome {
-        match &self.session {
-            Some(session) => terminate(&self.config, session),
-            None => Outcome::MissingId,
-        }
-    }
-}
-
 /// Where to forward through, and with which tools. Only `target` is required.
 ///
 /// Build it with [`Config::new`] and set fields after: it is non-exhaustive so
@@ -436,18 +411,21 @@ impl Config {
         }) {
             return invalid("SSM target must be a managed instance ID (i-… or mi-…).".into());
         }
-        for (label, path) in [
-            ("AWS CLI", &self.aws_cli),
-            ("Session Manager plugin", &self.session_manager_plugin),
+        for (tool, path) in [
+            (Tool::Aws, &self.aws_cli),
+            (Tool::Plugin, &self.session_manager_plugin),
         ] {
             if path.as_ref().is_some_and(|p| !p.is_absolute()) {
-                return invalid(format!("{label} path must be absolute."));
+                return invalid(format!("{} path must be absolute.", tool.label()));
             }
         }
         if let Some(path) = &self.session_manager_plugin
-            && !names_plugin(path)
+            && !Tool::Plugin.is_named_by(path)
         {
-            return invalid(format!("Plugin path must name {}.", file_name(PLUGIN)));
+            return invalid(format!(
+                "Plugin path must name {}.",
+                Tool::Plugin.file_name()
+            ));
         }
         for value in [&self.profile, &self.region].into_iter().flatten() {
             if value.is_empty() || value.chars().any(char::is_control) {
@@ -490,7 +468,6 @@ fn arguments(config: &Config, host: &str, port: u16) -> Result<Vec<String>, Erro
     Ok(args)
 }
 
-/// `--profile` and `--region`, for those that are set.
 fn profile_and_region(config: &Config) -> impl Iterator<Item = String> + '_ {
     [("--profile", &config.profile), ("--region", &config.region)]
         .into_iter()
@@ -507,11 +484,11 @@ fn aws_command(path: &Path) -> Command {
     command
 }
 
-fn executable(explicit: Option<&Path>, name: &str) -> Result<PathBuf, Error> {
+fn executable(explicit: Option<&Path>, tool: Tool) -> Result<PathBuf, Error> {
     let found = if let Some(path) = explicit {
         Some(path.to_owned()).filter(|p| p.is_file())
     } else {
-        let file = file_name(name);
+        let file = tool.file_name();
         std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)
                 .filter(|p| p.is_absolute())
@@ -519,7 +496,7 @@ fn executable(explicit: Option<&Path>, name: &str) -> Result<PathBuf, Error> {
                 .find(|p| p.is_file())
         })
     };
-    found.ok_or_else(|| Error::new(ErrorKind::ToolNotFound, format!("Could not find {name}. Install it or set its absolute path; a desktop app's PATH can differ from a terminal's.")))
+    found.ok_or_else(|| Error::new(ErrorKind::ToolNotFound, format!("Could not find {}. Install it or set its absolute path; a desktop app's PATH can differ from a terminal's.", tool.name())))
 }
 #[cfg(any(windows, test))]
 fn windows_plugin_lookup(aws: &Path, plugin: &Path) -> Result<(), Error> {
@@ -530,7 +507,9 @@ fn windows_plugin_lookup(aws: &Path, plugin: &Path) -> Result<(), Error> {
     let shadow = aws
         .parent()
         .ok_or_else(|| invalid("AWS CLI path has no parent directory.".into()))?
-        .join("session-manager-plugin.exe");
+        // Always the Windows name: this models CreateProcess's search, and its
+        // test runs on every platform.
+        .join(format!("{}.exe", Tool::Plugin.name()));
     if shadow.exists() {
         let actual = std::fs::canonicalize(shadow).map_err(|e| invalid(e.to_string()))?;
         let selected = std::fs::canonicalize(plugin).map_err(|e| invalid(e.to_string()))?;
@@ -542,8 +521,8 @@ fn windows_plugin_lookup(aws: &Path, plugin: &Path) -> Result<(), Error> {
 }
 
 fn command(config: &Config, args: &[String]) -> Result<Command, Error> {
-    let aws = executable(config.aws_cli.as_deref(), "aws")?;
-    let plugin = executable(config.session_manager_plugin.as_deref(), PLUGIN)?;
+    let aws = executable(config.aws_cli.as_deref(), Tool::Aws)?;
+    let plugin = executable(config.session_manager_plugin.as_deref(), Tool::Plugin)?;
     let mut paths = vec![
         plugin
             .parent()
@@ -565,22 +544,6 @@ fn command(config: &Config, args: &[String]) -> Result<Command, Error> {
     Ok(command)
 }
 
-// Keep the established command environment when possible, but cleanup does
-// not require the Session Manager plugin itself.
-fn cleanup_command(config: &Config, args: &[String]) -> Result<Command, Error> {
-    let mut command = match command(config, args) {
-        Ok(command) => command,
-        Err(_) => {
-            let mut command = aws_command(&executable(config.aws_cli.as_deref(), "aws")?);
-            command.args(args);
-            command
-        }
-    };
-    // --output controls stdout, not errors. Older CLIs ignore this environment setting.
-    command.env("AWS_CLI_ERROR_FORMAT", "legacy");
-    Ok(command)
-}
-
 #[derive(Default)]
 struct Output {
     port: Option<u16>,
@@ -588,10 +551,13 @@ struct Output {
     last_diagnostic: Option<String>,
     closed: bool,
     stdout_done: bool,
+    /// AWS said no before any session existed.
+    start_refused: bool,
 }
 impl Output {
-    fn line(&mut self, line: &str, stdout: bool) {
+    fn line(&mut self, line: &str, pipe: Pipe) {
         let line = sys::printable(line);
+        let stdout = pipe == Pipe::Stdout;
         if stdout
             && let Some(session) = line.strip_prefix("Starting session with SessionId: ")
             && valid_session_id(session)
@@ -616,6 +582,17 @@ impl Output {
         }
         // CLI tracebacks can contain plugin argv, including session tokens.
         // Keep only classified messages; never surface arbitrary CLI output.
+        // Only positive evidence counts: the plugin, which prints the session
+        // ID, runs after StartSession succeeded, so a CLI that ends without
+        // one for any other reason may have left a session open.
+        if pipe == Pipe::Stderr {
+            let error = cleanup::without_cli_prefix(&line);
+            if error.contains("when calling the StartSession operation")
+                || cleanup::credentials_missing(error)
+            {
+                self.start_refused = true;
+            }
+        }
         if let Some(message) = diagnostic(&line) {
             self.last_diagnostic = Some(message.into());
         }
@@ -672,24 +649,17 @@ fn diagnostic(line: &str) -> Option<&'static str> {
 }
 // Both long-lived sessions and best-effort cleanup must drain both pipes:
 // an unread pipe can block the CLI before it exits.
-fn capture_output(child: &mut Child) -> Arc<Mutex<Output>> {
+fn capture_output(process: &mut process::Process) -> Arc<Mutex<Output>> {
     let output = Arc::new(Mutex::new(Output::default()));
-    drain(
-        child.stdout.take().expect("stdout piped"),
-        output.clone(),
-        true,
-    );
-    drain(
-        child.stderr.take().expect("stderr piped"),
-        output.clone(),
-        false,
-    );
+    for (pipe, reader) in process.take_pipes() {
+        drain(reader, output.clone(), pipe);
+    }
     output
 }
 
-fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, stdout: bool) {
+fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, pipe: Pipe) {
     thread::spawn(move || {
-        let emit = |line: &[u8]| lock(&output).line(&String::from_utf8_lossy(line), stdout);
+        let emit = |line: &[u8]| lock(&output).line(&String::from_utf8_lossy(line), pipe);
         let mut reader = reader;
         let mut bytes = [0; 1024];
         let mut line = Vec::new();
@@ -716,7 +686,7 @@ fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, stdout:
         if !oversized && !line.is_empty() {
             emit(&line);
         }
-        if stdout {
+        if pipe == Pipe::Stdout {
             lock(&output).stdout_done = true;
         }
     });
@@ -759,7 +729,7 @@ impl Tunnel {
         // no report can come, and a waiting watch is told so.
         attempt.claim()?;
         let mut process = attempt
-            .check()
+            .ensure_not_cancelled()
             .and_then(|()| arguments(config, host, port))
             .and_then(|args| command(config, &args))
             .and_then(|command| {
@@ -768,7 +738,7 @@ impl Tunnel {
                 })
             })
             .inspect_err(|_| attempt.0.no_report())?;
-        let output = capture_output(process.child.as_mut().unwrap());
+        let output = capture_output(&mut process);
         let mut tunnel = Self {
             local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             process: Arc::new(Mutex::new(process)),
@@ -779,7 +749,7 @@ impl Tunnel {
         // Cancelled already: dropping `tunnel` stops it and reports cleanup.
         attempt.register(&tunnel.process)?;
         loop {
-            attempt.check()?;
+            attempt.ensure_not_cancelled()?;
             let running = lock(&tunnel.process).running();
             let (port, closed, reason) = {
                 let out = lock(&tunnel.output);
@@ -792,7 +762,7 @@ impl Tunnel {
                 ));
             }
             if let Some(port) = port {
-                attempt.check()?;
+                attempt.ensure_not_cancelled()?;
                 tunnel.local.set_port(port);
                 return Ok(tunnel);
             }
@@ -811,10 +781,10 @@ impl Tunnel {
     /// The loopback address to connect to, while the forwarding process lives
     /// and the attempt is not cancelled. Check before every new socket.
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
-        self.attempt.check()?;
-        let running = lock(&self.process).running();
+        self.attempt.ensure_not_cancelled()?;
+        let mut process = lock(&self.process);
         let output = lock(&self.output);
-        if running && !output.closed {
+        if live(&mut process, &output) {
             Ok(self.local)
         } else {
             Err(Error::new(
@@ -830,142 +800,22 @@ impl Tunnel {
     }
 }
 
-fn cleanup_response(bytes: &[u8], session: &str) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(without_exit_marker(text)) else {
-        return false;
-    };
-    value.get("SessionId").and_then(|id| id.as_str()) == Some(session)
-}
-
-// The CLI budget excludes the watchdog's bounded descendant shutdown and pipe drain.
-fn cleanup_deadline(command_deadline: Instant, exited: Option<Instant>) -> (Instant, Outcome) {
-    match exited.filter(|at| *at <= command_deadline) {
-        Some(at) => (at + Duration::from_secs(1), Outcome::Unconfirmed),
-        None => (command_deadline, Outcome::Transient),
-    }
-}
-
-// A timely exit marker can arrive while a pipe reader is still finishing.
-fn receive_cleanup_pipe<T>(
-    deadline: impl Fn() -> Instant,
-    mut receive: impl FnMut(Duration) -> Result<T, std::sync::mpsc::RecvTimeoutError>,
-) -> Option<T> {
-    loop {
-        let until = deadline();
-        match receive(until.saturating_duration_since(Instant::now())) {
-            Ok(value) => return Some(value),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if deadline() > until => continue,
-            Err(_) => return None,
-        }
-    }
-}
-
-fn run_cleanup(command: Command, session: &str, timeout: Duration) -> Outcome {
-    let command_deadline = Instant::now() + timeout;
-    let exited = Arc::new(Mutex::new(None));
-    let Ok(mut process) = process::Process::spawn(command) else {
-        return Outcome::Unconfirmed;
-    };
-    let child = process.child.as_mut().expect("cleanup child");
-    let (send, receive) = std::sync::mpsc::channel();
-    for (stdout, mut pipe) in [
-        (
-            true,
-            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-        ),
-        (
-            false,
-            Box::new(child.stderr.take().unwrap()) as Box<dyn Read + Send>,
-        ),
-    ] {
-        let send = send.clone();
-        let exited = exited.clone();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut buffer = [0u8; 1024];
-            let result = loop {
-                match pipe.read(&mut buffer) {
-                    Ok(0) => break Ok(bytes),
-                    Ok(count) => {
-                        let keep = count.min((OUTPUT_LIMIT + 1).saturating_sub(bytes.len()));
-                        bytes.extend_from_slice(&buffer[..keep]);
-                        if stdout {
-                            let mut exited = lock(&exited);
-                            let marker = EXITED.as_bytes();
-                            if exited.is_none()
-                                && bytes.windows(marker.len()).any(|part| part == marker)
-                            {
-                                *exited = Some(Instant::now());
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => break Err(error),
-                }
-            };
-            let _ = send.send((stdout, result));
-        });
-    }
-    drop(send);
-    let success = loop {
-        let (deadline, timeout_outcome) = cleanup_deadline(command_deadline, *lock(&exited));
-        if Instant::now() >= deadline {
-            process.stop();
-            return timeout_outcome;
-        }
-        match process.child.as_mut().unwrap().try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(_) => return Outcome::Unconfirmed,
-        }
-    };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    for _ in 0..2 {
-        match receive_cleanup_pipe(
-            || cleanup_deadline(command_deadline, *lock(&exited)).0,
-            |timeout| receive.recv_timeout(timeout),
-        ) {
-            Some((is_stdout, Ok(bytes))) => {
-                if is_stdout {
-                    stdout = bytes;
-                } else {
-                    stderr = bytes;
-                }
-            }
-            _ => return Outcome::Unconfirmed,
-        }
-    }
-    cleanup::classify(success, &stdout, &stderr, session)
-}
-
-fn terminate(config: &Config, session: &str) -> Outcome {
-    let mut args = vec![
-        "ssm".into(),
-        "terminate-session".into(),
-        "--session-id".into(),
-        session.into(),
-        "--output".into(),
-        "json".into(),
-    ];
-    args.extend(profile_and_region(config));
-    cleanup_command(config, &args).map_or(Outcome::Unconfirmed, |command| {
-        run_cleanup(command, session, Duration::from_secs(3))
-    })
+/// Whether a tunnel is still up: its process runs and the CLI has not said
+/// the session closed. Takes guards, since `Drop` reads it under the process
+/// lock.
+fn live(process: &mut process::Process, output: &Output) -> bool {
+    process.running() && !output.closed
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
         // Read before stopping it: a CLI that ended without being told to,
-        // say because AWS refused StartSession, and never printed a session
-        // ID started no session, so there is nothing to terminate or warn
-        // about. One stopped by `cancel` or a timeout might have.
+        // said AWS refused StartSession or its credentials, and never printed
+        // a session ID started no session, so there is nothing to terminate
+        // or warn about. One stopped by `cancel` or a timeout might have.
         let ended_unasked = {
             let mut process = lock(&self.process);
-            let ended = !process.stopped && (lock(&self.output).closed || !process.running());
+            let ended = !process.stopped() && !live(&mut process, &lock(&self.output));
             process.stop();
             ended
         };
@@ -975,10 +825,10 @@ impl Drop for Tunnel {
         thread::spawn(
             move || match cleanup_session(&output, Duration::from_secs(1)) {
                 Some(session) => {
-                    let outcome = terminate(&config, &session);
+                    let outcome = cleanup::terminate(&config, &session);
                     attempt.report(Cleanup::new(&config, Some(session), outcome));
                 }
-                None if ended_unasked => attempt.0.no_report(),
+                None if ended_unasked && lock(&output).start_refused => attempt.0.no_report(),
                 None => attempt.report(Cleanup::new(&config, None, Outcome::MissingId)),
             },
         );
@@ -1014,11 +864,13 @@ fn exits_within(pid: i32, within: Duration) -> bool {
 }
 
 #[cfg(test)]
+fn config() -> Config {
+    Config::new("i-0123456789abcdef0")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn config() -> Config {
-        Config::new("i-0123456789abcdef0")
-    }
     #[test]
     fn cleanup_waits_for_late_stdout_but_not_indefinitely() {
         let output = Arc::new(Mutex::new(Output::default()));
@@ -1028,7 +880,7 @@ mod tests {
             drain(
                 std::io::Cursor::new(b"Starting session with SessionId: late-session"),
                 pending,
-                true,
+                Pipe::Stdout,
             );
         });
         assert_eq!(
@@ -1044,7 +896,7 @@ mod tests {
     #[test]
     fn cleanup_returns_on_stdout_eof_before_timeout() {
         let output = Arc::new(Mutex::new(Output::default()));
-        drain(std::io::empty(), output.clone(), true);
+        drain(std::io::empty(), output.clone(), Pipe::Stdout);
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
         assert_eq!(cleanup_session(&output, timeout), None);
@@ -1103,145 +955,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_needs_a_session_and_an_unconfirmed_outcome() {
-        for (session, outcome, expected) in [
-            (Some("s-1"), Outcome::Transient, true),
-            (Some("s-1"), Outcome::AuthenticationRequired, true),
-            (Some("s-1"), Outcome::Unconfirmed, true),
-            (Some("s-1"), Outcome::Confirmed, false),
-            (Some("s-1"), Outcome::MissingId, false),
-            (None, Outcome::Unconfirmed, false),
-        ] {
-            let result = Cleanup::new(&config(), session.map(Into::into), outcome);
-            assert_eq!(result.can_retry(), expected, "{session:?} {outcome:?}");
-        }
-        assert_eq!(
-            Cleanup::new(&config(), None, Outcome::Unconfirmed).retry(),
-            Outcome::MissingId
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cleanup_classifies_completed_cli_through_watchdog() {
-        for (script, timeout, expected) in [
-            (
-                "printf '{\"SessionId\":\"alice-123\"}'",
-                SETTLE,
-                Outcome::Confirmed,
-            ),
-            (
-                "printf '{\"SessionId\":\"alice-123\"}'; exit 1",
-                SETTLE,
-                Outcome::Unconfirmed,
-            ),
-            (
-                "echo 'An error occurred (AccessDeniedException) when calling the TerminateSession operation: denied' >&2; exit 1",
-                SETTLE,
-                Outcome::PermissionDenied,
-            ),
-            ("sleep 60", Duration::from_millis(100), Outcome::Transient),
-        ] {
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", script]);
-            assert_eq!(
-                run_cleanup(command, "alice-123", timeout),
-                expected,
-                "{script}"
-            );
-        }
-    }
-    #[test]
-    fn cleanup_deadline_separates_cli_timeout_from_watchdog_drain() {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        for exited in [None, Some(deadline + Duration::from_millis(1))] {
-            assert_eq!(
-                cleanup_deadline(deadline, exited),
-                (deadline, Outcome::Transient)
-            );
-        }
-        let exited = deadline - Duration::from_millis(100);
-        let (drain, outcome) = cleanup_deadline(deadline, Some(exited));
-        assert_eq!(drain, exited + Duration::from_secs(1));
-        assert!(drain > deadline);
-        assert_eq!(outcome, Outcome::Unconfirmed);
-        assert_eq!(
-            cleanup_deadline(deadline, Some(deadline)).0,
-            deadline + Duration::from_secs(1)
-        );
-    }
-    #[test]
-    fn cleanup_pipe_timeout_uses_exit_marker_recorded_during_wait() {
-        use std::sync::mpsc::RecvTimeoutError;
-        let command_deadline = Instant::now();
-        let exited = std::cell::Cell::new(None);
-        let result = receive_cleanup_pipe(
-            || cleanup_deadline(command_deadline, exited.get()).0,
-            |_| {
-                if exited.replace(Some(command_deadline)).is_none() {
-                    Err(RecvTimeoutError::Timeout)
-                } else {
-                    Ok("permission denied")
-                }
-            },
-        );
-        assert_eq!(result, Some("permission denied"));
-    }
-
-    #[test]
-    fn cleanup_pins_error_format_with_and_without_plugin() {
-        let executable = std::env::current_exe().unwrap();
-        for plugin in [
-            executable.clone(),
-            executable.with_extension("missing-plugin"),
-        ] {
-            let config = Config {
-                aws_cli: Some(executable.clone()),
-                session_manager_plugin: Some(plugin),
-                ..config()
-            };
-            let command = cleanup_command(&config, &[]).unwrap();
-            assert_eq!(
-                command
-                    .get_envs()
-                    .find(|(key, _)| *key == "AWS_CLI_ERROR_FORMAT")
-                    .and_then(|(_, value)| value),
-                Some(std::ffi::OsStr::new("legacy"))
-            );
-        }
-    }
-    #[test]
-    fn cleanup_accepts_only_matching_json_response() {
-        let marker = b"{\"SessionId\":\"alice-123\"}\nSSM_TUNNEL_CHILD_EXITED\n";
-        assert!(cleanup_response(marker, "alice-123"));
-        assert!(!cleanup_response(marker, "other-123"));
-        assert!(!cleanup_response(b"{bad}", "alice-123"));
-        assert!(!cleanup_response(
-            b"{\"SessionId\":\"alice-123\"} trailing",
-            "alice-123"
-        ));
-    }
-    #[cfg(unix)]
-    #[test]
-    fn cleanup_command_does_not_require_plugin() {
-        let directory =
-            std::env::temp_dir().join(format!("ssm-tunnel-cleanup-command-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let aws = directory.join("aws");
-        write_script(&aws, "#!/bin/sh\nprintf '{\"SessionId\":\"alice-123\"}'\n");
-        let config = Config {
-            aws_cli: Some(aws),
-            session_manager_plugin: Some(directory.join("missing-plugin")),
-            ..config()
-        };
-        let command = cleanup_command(&config, &[]).unwrap();
-        assert_eq!(
-            run_cleanup(command, "alice-123", SETTLE),
-            Outcome::Confirmed
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-    #[test]
     fn windows_plugin_override_refuses_a_shadowing_cli_directory() {
         let root =
             std::env::temp_dir().join(format!("ssm-tunnel-plugin-lookup-{}", std::process::id()));
@@ -1287,14 +1000,14 @@ mod tests {
     #[test]
     fn only_a_valid_stdout_bound_port_is_ready() {
         let mut out = Output::default();
-        out.line("Starting session with SessionId: user-123", true);
-        out.line("Port 15432 opened for sessionId user-123.", false);
-        out.line("Port 0 opened for sessionId user-123.", true);
-        out.line("Port 65536 opened for sessionId user-123.", true);
+        out.line("Starting session with SessionId: user-123", Pipe::Stdout);
+        out.line("Port 15432 opened for sessionId user-123.", Pipe::Stderr);
+        out.line("Port 0 opened for sessionId user-123.", Pipe::Stdout);
+        out.line("Port 65536 opened for sessionId user-123.", Pipe::Stdout);
         assert_eq!(out.port, None);
-        out.line("Port 15432 opened for sessionId user-123.", true);
+        out.line("Port 15432 opened for sessionId user-123.", Pipe::Stdout);
         assert_eq!(out.port, Some(15432));
-        out.line("Exiting session with sessionId: user-123.", true);
+        out.line("Exiting session with sessionId: user-123.", Pipe::Stdout);
         assert!(out.closed);
     }
     #[test]
@@ -1306,14 +1019,17 @@ mod tests {
             "Alice_1+=,.@-0123456789abcdef0",
         ] {
             let mut out = Output::default();
-            out.line(&format!("Starting session with SessionId: {session}"), true);
+            out.line(
+                &format!("Starting session with SessionId: {session}"),
+                Pipe::Stdout,
+            );
             assert_eq!(out.session.as_deref(), Some(session));
             assert_eq!(out.port, None);
             let mut out = Output::default();
             let ready = format!("Port 15432 opened for sessionId {session}.");
-            out.line(&ready, false);
+            out.line(&ready, Pipe::Stderr);
             assert_eq!(out.port, None);
-            out.line(&ready, true);
+            out.line(&ready, Pipe::Stdout);
             assert_eq!(out.port, Some(15432));
             assert_eq!(out.session.as_deref(), Some(session));
         }
@@ -1323,8 +1039,14 @@ mod tests {
     fn ssm_readiness_rejects_malformed_session_ids() {
         for session in ["", "alice db", "alice/db", "alice;db", "alice\"db"] {
             let mut out = Output::default();
-            out.line(&format!("Starting session with SessionId: {session}"), true);
-            out.line(&format!("Port 15432 opened for sessionId {session}."), true);
+            out.line(
+                &format!("Starting session with SessionId: {session}"),
+                Pipe::Stdout,
+            );
+            out.line(
+                &format!("Port 15432 opened for sessionId {session}."),
+                Pipe::Stdout,
+            );
             assert_eq!(out.session, None);
             assert_eq!(out.port, None);
         }
@@ -1334,20 +1056,50 @@ mod tests {
     #[test]
     fn watchdog_exit_invalidates_readiness_before_cleanup_finishes() {
         let mut out = Output::default();
-        out.line("Port 15432 opened for sessionId test-session.", true);
-        out.line(EXITED, true);
+        out.line(
+            "Port 15432 opened for sessionId test-session.",
+            Pipe::Stdout,
+        );
+        out.line(EXITED, Pipe::Stdout);
         assert!(out.closed);
     }
 
+    #[test]
+    fn only_a_refusal_before_any_session_counts_as_one() {
+        for (line, refused) in [
+            (
+                "An error occurred (AccessDeniedException) when calling the StartSession operation: denied",
+                true,
+            ),
+            (
+                "aws: [ERROR]: An error occurred (TargetNotConnected) when calling the StartSession operation: offline",
+                true,
+            ),
+            (
+                "Error loading SSO Token: Token for default does not exist",
+                true,
+            ),
+            (
+                "[Errno 13] Permission denied: 'session-manager-plugin'",
+                false,
+            ),
+        ] {
+            let mut out = Output::default();
+            out.line(line, Pipe::Stdout);
+            assert!(!out.start_refused, "stdout never counts: {line}");
+            out.line(line, Pipe::Stderr);
+            assert_eq!(out.start_refused, refused, "{line}");
+        }
+    }
     #[test]
     fn cli_traceback_cannot_expose_session_tokens() {
         let mut out = Output::default();
         out.line(
             "CalledProcessError: command ['plugin', 'SECRET_TOKEN'] failed",
-            false,
+            Pipe::Stderr,
         );
         assert!(!out.reason().contains("SECRET_TOKEN"));
-        out.line("Error loading SSO Token: expired", false);
+        out.line("Error loading SSO Token: expired", Pipe::Stderr);
         assert!(out.reason().contains("aws sso login"));
     }
     #[test]
@@ -1422,7 +1174,14 @@ fn fake_cli() -> Option<i32> {
     }
     let behavior = std::env::var("SSM_TUNNEL_TEST_BEHAVIOR").unwrap();
     if behavior == "fail" {
-        let _ = writeln!(std::io::stderr(), "TargetNotConnected");
+        let _ = writeln!(
+            std::io::stderr(),
+            "An error occurred (TargetNotConnected) when calling the StartSession operation: i-0123456789abcdef0 is not connected."
+        );
+        return Some(1);
+    }
+    // The plugin failing after StartSession succeeded: no ID, but a session.
+    if behavior == "crash" {
         return Some(1);
     }
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1467,6 +1226,10 @@ mod lifecycle_tests {
         attempt: Attempt,
     }
     impl Fixture {
+        fn open_on_thread(&self, attempt: &Attempt) -> thread::JoinHandle<Result<Tunnel, Error>> {
+            let (config, attempt) = (self.config.clone(), attempt.clone());
+            thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
+        }
         fn open(&self) -> Tunnel {
             Tunnel::open(&self.config, "db.example", 5432, &self.attempt).unwrap_or_else(|error| {
                 panic!(
@@ -1497,7 +1260,7 @@ mod lifecycle_tests {
                     "#!/bin/sh\nif [ \"$2\" = terminate-session ]; then exit 0; fi\nexport SSM_TUNNEL_TEST_ROLE=cli SSM_TUNNEL_TEST_BEHAVIOR={behavior}\nexport SSM_TUNNEL_TEST_LOG='{log}'\nexec '{quoted}'\n"
                 ),
             );
-            let plugin = root.join(PLUGIN);
+            let plugin = root.join(Tool::Plugin.name());
             write_script(&plugin, "#!/bin/sh\nexit 0\n");
             Self {
                 root,
@@ -1563,10 +1326,10 @@ mod lifecycle_tests {
         let receiver = fixture.attempt.observe_cleanup();
         drop(tunnel);
         // Reaching here before providing output proves local Drop did not wait.
-        output
-            .lock()
-            .unwrap()
-            .line("Starting session with SessionId: late-session", true);
+        output.lock().unwrap().line(
+            "Starting session with SessionId: late-session",
+            Pipe::Stdout,
+        );
         let result = cleanup_result(receiver);
         assert_eq!(result.outcome, Outcome::Confirmed);
         assert_eq!(result.session.as_deref(), Some("late-session"));
@@ -1662,8 +1425,8 @@ mod lifecycle_tests {
 
     #[test]
     fn a_refused_start_reports_no_cleanup_but_a_cancelled_one_does() {
-        // The fake CLI exits 1 without printing a session ID, as the AWS CLI
-        // does when StartSession is refused.
+        // The fake CLI exits 1 without printing a session ID, saying
+        // StartSession was refused.
         let fixture = Fixture::new("fail");
         let watch = fixture.attempt.observe_cleanup();
         let error = Tunnel::open(&fixture.config, "db.example", 5432, &fixture.attempt)
@@ -1674,12 +1437,15 @@ mod lifecycle_tests {
         assert_eq!(watch.wait_timeout(SETTLE).map(|c| c.outcome), None);
         assert!(started.elapsed() < SETTLE, "the watch was never resolved");
 
+        // Without that, the session may exist.
+        let fixture = Fixture::new("crash");
+        let watch = fixture.attempt.observe_cleanup();
+        assert!(Tunnel::open(&fixture.config, "db.example", 5432, &fixture.attempt).is_err());
+        assert_eq!(cleanup_result(watch).outcome, Outcome::MissingId);
+
         let fixture = Fixture::new("hang");
         let watch = fixture.attempt.observe_cleanup();
-        let worker = {
-            let (config, attempt) = (fixture.config.clone(), fixture.attempt.clone());
-            thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
-        };
+        let worker = fixture.open_on_thread(&fixture.attempt);
         thread::sleep(Duration::from_millis(200));
         fixture.attempt.cancel();
         assert!(worker.join().unwrap().is_err());
@@ -1714,10 +1480,7 @@ mod lifecycle_tests {
         );
         fixture.config.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
         let attempt = Attempt::new();
-        let worker = {
-            let (config, attempt) = (fixture.config.clone(), attempt.clone());
-            thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
-        };
+        let worker = fixture.open_on_thread(&attempt);
         // Cancel mid-startup: once the fake plugin has bound, never before.
         let log = fixture.root.join("test.log");
         let deadline = Instant::now() + SETTLE;

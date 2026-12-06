@@ -1,17 +1,19 @@
 //! A small re-exec watchdog: its stdin belongs only to the app. EOF ends the
 //! entire CLI process group, including the plugin, even after an app crash.
 #[cfg(any(unix, test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     collections::VecDeque,
     fmt,
     io::{self, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
+    time::Instant,
 };
 pub(crate) const COMMAND: &str = "SSM_TUNNEL_WATCHDOG";
 /// Set once `dispatch_watchdog` has run in this process and found it is not
@@ -24,7 +26,6 @@ static DISPATCHED: AtomicBool = AtomicBool::new(false);
 pub(crate) struct NotDispatched;
 impl NotDispatched {
     pub(crate) const MESSAGE: &str = "this program does not call ssm_tunnel::dispatch_watchdog() at the start of main, so it cannot supervise the AWS CLI";
-    /// Whether `error` is this refusal.
     pub(crate) fn is(error: &io::Error) -> bool {
         error.get_ref().is_some_and(|inner| inner.is::<Self>())
     }
@@ -36,7 +37,7 @@ impl fmt::Display for NotDispatched {
 }
 impl std::error::Error for NotDispatched {}
 
-fn dispatched(dispatched: bool) -> io::Result<()> {
+fn ensure_dispatched(dispatched: bool) -> io::Result<()> {
     if dispatched {
         Ok(())
     } else {
@@ -44,14 +45,22 @@ fn dispatched(dispatched: bool) -> io::Result<()> {
     }
 }
 
+/// One of a child's two output streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pipe {
+    Stdout,
+    Stderr,
+}
+
+/// Each pipe's output, as [`Process::read_capped`] sends it.
+pub(crate) type PipeOutputs = mpsc::Receiver<(Pipe, io::Result<Vec<u8>>)>;
+
 pub(crate) struct Process {
     pub child: Option<Child>,
-    /// Told to stop by its owner, rather than ending on its own.
-    pub stopped: bool,
 }
 impl Process {
     pub fn spawn(command: Command) -> io::Result<Self> {
-        dispatched(DISPATCHED.load(Ordering::Acquire))?;
+        ensure_dispatched(DISPATCHED.load(Ordering::Acquire))?;
         let program = command
             .get_program()
             .to_str()
@@ -88,20 +97,81 @@ impl Process {
         }
         Ok(Self {
             child: Some(crate::sys::spawn(&mut helper)?),
-            stopped: false,
         })
     }
     pub fn stop(&mut self) {
-        self.stopped = true;
         if let Some(child) = &mut self.child {
             drop(child.stdin.take());
         }
     }
+    /// Whether its owner told it to stop, rather than it ending on its own:
+    /// `stop` is all that closes the watchdog's stdin.
+    pub fn stopped(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|child| child.stdin.is_none())
+    }
     pub fn running(&mut self) -> bool {
-        matches!(
-            self.child.as_mut().expect("live child").try_wait(),
-            Ok(None)
-        )
+        matches!(self.try_wait(), Ok(None))
+    }
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.as_mut().expect("live child").try_wait()
+    }
+    /// The watchdog's stdout and stderr. They can be taken only once.
+    pub fn take_pipes(&mut self) -> [(Pipe, Box<dyn Read + Send>); 2] {
+        let child = self.child.as_mut().expect("live child");
+        [
+            (
+                Pipe::Stdout,
+                Box::new(child.stdout.take().expect("stdout piped")),
+            ),
+            (
+                Pipe::Stderr,
+                Box::new(child.stderr.take().expect("stderr piped")),
+            ),
+        ]
+    }
+    /// Reads both pipes to their end, each on a thread of its own, and sends
+    /// what each held. At most one byte past [`crate::OUTPUT_LIMIT`] is kept,
+    /// so oversized output can still be told apart, but every byte is read:
+    /// a full pipe would block the CLI before it exits. Also returns when the
+    /// watchdog's exit marker first appeared on stdout.
+    pub fn read_capped(&mut self) -> (PipeOutputs, Arc<OnceLock<Instant>>) {
+        let (send, receive) = mpsc::channel();
+        let exited = Arc::new(OnceLock::new());
+        for (pipe, mut reader) in self.take_pipes() {
+            let send = send.clone();
+            let exited = (pipe == Pipe::Stdout).then(|| exited.clone());
+            thread::spawn(move || {
+                let marker = crate::EXITED.as_bytes();
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 1024];
+                let result = loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break Ok(bytes),
+                        Ok(count) => {
+                            // Only the new bytes, and the end of the old ones a
+                            // marker could straddle, need searching.
+                            let fresh = bytes.len().saturating_sub(marker.len() - 1);
+                            let room = (crate::OUTPUT_LIMIT + 1).saturating_sub(bytes.len());
+                            bytes.extend_from_slice(&buffer[..count.min(room)]);
+                            if let Some(exited) = &exited
+                                && exited.get().is_none()
+                                && bytes[fresh..]
+                                    .windows(marker.len())
+                                    .any(|part| part == marker)
+                            {
+                                let _ = exited.set(Instant::now());
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Err(error),
+                    }
+                };
+                let _ = send.send((pipe, result));
+            });
+        }
+        (receive, exited)
     }
 }
 impl Drop for Process {
@@ -304,8 +374,8 @@ static BEFORE_LIBTEST: extern "C" fn() = {
 mod hook_tests {
     #[test]
     fn spawning_without_the_hook_is_refused_with_a_reason() {
-        assert!(super::dispatched(true).is_ok());
-        let error = super::dispatched(false).unwrap_err();
+        assert!(super::ensure_dispatched(true).is_ok());
+        let error = super::ensure_dispatched(false).unwrap_err();
         assert!(error.to_string().contains("dispatch_watchdog"), "{error}");
     }
 }
@@ -556,7 +626,6 @@ mod windows_tests {
             .stdout(Stdio::piped());
         let mut process = Process {
             child: Some(crate::sys::spawn(&mut command).unwrap()),
-            stopped: false,
         };
         let stdout = process.child.as_mut().unwrap().stdout.take().unwrap();
         let (send, receive) = mpsc::channel();
