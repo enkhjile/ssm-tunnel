@@ -119,10 +119,7 @@ fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &str) -> Outco
     let Ok(error) = std::str::from_utf8(stderr) else {
         return Outcome::Unconfirmed;
     };
-    let error = error.trim();
-    let error = error
-        .strip_prefix("aws: [ERROR]:")
-        .map_or(error, str::trim_start);
+    let error = without_cli_prefix(error);
     if let Some(rest) = error.strip_prefix("An error occurred (")
         && let Some((code, suffix)) =
             rest.split_once(") when calling the TerminateSession operation")
@@ -158,16 +155,7 @@ fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &str) -> Outco
             _ => Outcome::Unconfirmed,
         };
     }
-    if error.starts_with("Unable to locate credentials.")
-        || error.starts_with("Error loading SSO Token:")
-        || error.starts_with("Token has expired and refresh failed")
-        || error.starts_with(
-            "Error when retrieving token from sso: Token has expired and refresh failed",
-        )
-        || error.starts_with(
-            "The SSO session associated with this profile has expired or is otherwise invalid",
-        )
-    {
+    if credentials_missing(error) {
         Outcome::AuthenticationRequired
     } else if error.starts_with("Could not connect to the endpoint URL:")
         || error.starts_with("Connect timeout on endpoint URL:")
@@ -180,6 +168,28 @@ fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &str) -> Outco
     } else {
         Outcome::Unconfirmed
     }
+}
+
+/// `error` trimmed, without the `aws: [ERROR]:` prefix newer CLIs add.
+pub(crate) fn without_cli_prefix(error: &str) -> &str {
+    let error = error.trim();
+    error
+        .strip_prefix("aws: [ERROR]:")
+        .map_or(error, str::trim_start)
+}
+
+/// Whether the CLI stopped because credentials are missing or expired, which
+/// it finds out before calling AWS.
+pub(crate) fn credentials_missing(error: &str) -> bool {
+    error.starts_with("Unable to locate credentials.")
+        || error.starts_with("Error loading SSO Token:")
+        || error.starts_with("Token has expired and refresh failed")
+        || error.starts_with(
+            "Error when retrieving token from sso: Token has expired and refresh failed",
+        )
+        || error.starts_with(
+            "The SSO session associated with this profile has expired or is otherwise invalid",
+        )
 }
 
 fn cleanup_response(bytes: &[u8], session: &str) -> bool {

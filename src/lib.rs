@@ -250,8 +250,8 @@ impl Attempt {
     /// dropped after use, after a failed or cancelled startup, or before its
     /// session ID arrived. Resolves to `None` once no report can come:
     /// [`Tunnel::open`] failed before starting anything, the CLI ended on its
-    /// own without a session ID (AWS refused to start one), or every clone
-    /// of this attempt was dropped with no report waiting.
+    /// own without a session ID and said AWS refused to start one, or every
+    /// clone of this attempt was dropped with no report waiting.
     pub fn observe_cleanup(&self) -> CleanupWatch {
         CleanupWatch(self.0.cleanup.clone())
     }
@@ -551,6 +551,8 @@ struct Output {
     last_diagnostic: Option<String>,
     closed: bool,
     stdout_done: bool,
+    /// AWS said no before any session existed.
+    start_refused: bool,
 }
 impl Output {
     fn line(&mut self, line: &str, pipe: Pipe) {
@@ -580,6 +582,17 @@ impl Output {
         }
         // CLI tracebacks can contain plugin argv, including session tokens.
         // Keep only classified messages; never surface arbitrary CLI output.
+        // Only positive evidence counts: the plugin, which prints the session
+        // ID, runs after StartSession succeeded, so a CLI that ends without
+        // one for any other reason may have left a session open.
+        if pipe == Pipe::Stderr {
+            let error = cleanup::without_cli_prefix(&line);
+            if error.contains("when calling the StartSession operation")
+                || cleanup::credentials_missing(error)
+            {
+                self.start_refused = true;
+            }
+        }
         if let Some(message) = diagnostic(&line) {
             self.last_diagnostic = Some(message.into());
         }
@@ -797,9 +810,9 @@ fn live(process: &mut process::Process, output: &Output) -> bool {
 impl Drop for Tunnel {
     fn drop(&mut self) {
         // Read before stopping it: a CLI that ended without being told to,
-        // say because AWS refused StartSession, and never printed a session
-        // ID started no session, so there is nothing to terminate or warn
-        // about. One stopped by `cancel` or a timeout might have.
+        // said AWS refused StartSession or its credentials, and never printed
+        // a session ID started no session, so there is nothing to terminate
+        // or warn about. One stopped by `cancel` or a timeout might have.
         let ended_unasked = {
             let mut process = lock(&self.process);
             let ended = !process.stopped() && !live(&mut process, &lock(&self.output));
@@ -815,7 +828,7 @@ impl Drop for Tunnel {
                     let outcome = cleanup::terminate(&config, &session);
                     attempt.report(Cleanup::new(&config, Some(session), outcome));
                 }
-                None if ended_unasked => attempt.0.no_report(),
+                None if ended_unasked && lock(&output).start_refused => attempt.0.no_report(),
                 None => attempt.report(Cleanup::new(&config, None, Outcome::MissingId)),
             },
         );
@@ -1052,6 +1065,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refusal_before_any_session_counts_as_one() {
+        for (line, refused) in [
+            (
+                "An error occurred (AccessDeniedException) when calling the StartSession operation: denied",
+                true,
+            ),
+            (
+                "aws: [ERROR]: An error occurred (TargetNotConnected) when calling the StartSession operation: offline",
+                true,
+            ),
+            (
+                "Error loading SSO Token: Token for default does not exist",
+                true,
+            ),
+            (
+                "[Errno 13] Permission denied: 'session-manager-plugin'",
+                false,
+            ),
+        ] {
+            let mut out = Output::default();
+            out.line(line, Pipe::Stdout);
+            assert!(!out.start_refused, "stdout never counts: {line}");
+            out.line(line, Pipe::Stderr);
+            assert_eq!(out.start_refused, refused, "{line}");
+        }
+    }
+    #[test]
     fn cli_traceback_cannot_expose_session_tokens() {
         let mut out = Output::default();
         out.line(
@@ -1134,7 +1174,14 @@ fn fake_cli() -> Option<i32> {
     }
     let behavior = std::env::var("SSM_TUNNEL_TEST_BEHAVIOR").unwrap();
     if behavior == "fail" {
-        let _ = writeln!(std::io::stderr(), "TargetNotConnected");
+        let _ = writeln!(
+            std::io::stderr(),
+            "An error occurred (TargetNotConnected) when calling the StartSession operation: i-0123456789abcdef0 is not connected."
+        );
+        return Some(1);
+    }
+    // The plugin failing after StartSession succeeded: no ID, but a session.
+    if behavior == "crash" {
         return Some(1);
     }
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1378,8 +1425,8 @@ mod lifecycle_tests {
 
     #[test]
     fn a_refused_start_reports_no_cleanup_but_a_cancelled_one_does() {
-        // The fake CLI exits 1 without printing a session ID, as the AWS CLI
-        // does when StartSession is refused.
+        // The fake CLI exits 1 without printing a session ID, saying
+        // StartSession was refused.
         let fixture = Fixture::new("fail");
         let watch = fixture.attempt.observe_cleanup();
         let error = Tunnel::open(&fixture.config, "db.example", 5432, &fixture.attempt)
@@ -1389,6 +1436,12 @@ mod lifecycle_tests {
         let started = Instant::now();
         assert_eq!(watch.wait_timeout(SETTLE).map(|c| c.outcome), None);
         assert!(started.elapsed() < SETTLE, "the watch was never resolved");
+
+        // Without that, the session may exist.
+        let fixture = Fixture::new("crash");
+        let watch = fixture.attempt.observe_cleanup();
+        assert!(Tunnel::open(&fixture.config, "db.example", 5432, &fixture.attempt).is_err());
+        assert_eq!(cleanup_result(watch).outcome, Outcome::MissingId);
 
         let fixture = Fixture::new("hang");
         let watch = fixture.attempt.observe_cleanup();

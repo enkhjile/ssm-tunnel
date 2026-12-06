@@ -54,8 +54,8 @@ same settings. `observe_cleanup` resolves with the remote termination outcome
 whether `open` succeeded, failed or was cancelled, including when the session
 ID arrived after startup ended, and with `None` once no report can come:
 `open` failed before starting anything, the CLI ended on its own without a
-session ID (AWS refused to start the session, so there is none to end), or
-every clone of the attempt was dropped with no report waiting.
+session ID and said AWS refused to start the session (so there is none to
+end), or every clone of the attempt was dropped with no report waiting.
 `Outcome::is_transient` separates a retry-worthy failure from one that needs
 the user (`needs_user_action`: credentials, permissions).
 
