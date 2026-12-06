@@ -52,9 +52,9 @@ pub struct Cleanup {
     pub outcome: Outcome,
     /// The SSM session ID, if the CLI reported one.
     pub session: Option<String>,
-    /// The configured AWS profile.
+    /// The configured AWS profile, which [`Cleanup::retry`] uses.
     pub profile: Option<String>,
-    /// The configured AWS region.
+    /// The configured AWS region, which [`Cleanup::retry`] uses.
     pub region: Option<String>,
     config: Config,
 }
@@ -74,18 +74,21 @@ impl Cleanup {
     pub fn can_retry(&self) -> bool {
         self.session.is_some() && !matches!(self.outcome, Outcome::Confirmed | Outcome::MissingId)
     }
-    /// Runs `terminate-session` again with the original CLI, profile and
-    /// region, through the CLI's normal credential chain. Blocks for at most
-    /// about four seconds. Does not update `self`.
+    /// Runs `terminate-session` again with the original CLI and `self`'s
+    /// profile and region, through the CLI's normal credential chain. Blocks
+    /// for at most about four seconds. Does not update `self`.
     ///
     /// In a process that never ran
     /// [`dispatch_watchdog`](crate::dispatch_watchdog) nothing can be started,
     /// so this returns [`Outcome::Unconfirmed`].
     pub fn retry(&self) -> Outcome {
-        match &self.session {
-            Some(session) => terminate(&self.config, session),
-            None => Outcome::MissingId,
-        }
+        let Some(session) = &self.session else {
+            return Outcome::MissingId;
+        };
+        let mut config = self.config.clone();
+        config.profile.clone_from(&self.profile);
+        config.region.clone_from(&self.region);
+        terminate(&config, session)
     }
 }
 
@@ -279,6 +282,30 @@ mod tests {
     use crate::config;
     #[cfg(unix)]
     use crate::{SETTLE, write_script};
+    #[cfg(unix)]
+    #[test]
+    fn retry_uses_the_profile_and_region_it_shows() {
+        let directory =
+            std::env::temp_dir().join(format!("ssm-tunnel-retry-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let aws = directory.join("aws");
+        write_script(
+            &aws,
+            "#!/bin/sh\ncase \"$*\" in *'--profile edited --region eu-west-1'*) printf '{\"SessionId\":\"s-1\"}' ;; *) exit 1 ;; esac\n",
+        );
+        let config = Config {
+            aws_cli: Some(aws),
+            session_manager_plugin: Some(directory.join("missing-plugin")),
+            profile: Some("original".into()),
+            ..config()
+        };
+        let mut report = Cleanup::new(&config, Some("s-1".into()), Outcome::Transient);
+        assert_eq!(report.retry(), Outcome::Unconfirmed);
+        report.profile = Some("edited".into());
+        report.region = Some("eu-west-1".into());
+        assert_eq!(report.retry(), Outcome::Confirmed);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn retry_needs_a_session_and_an_unconfirmed_outcome() {
         for (session, outcome, expected) in [
