@@ -563,7 +563,8 @@ struct Output {
 }
 impl Output {
     fn line(&mut self, line: &str, pipe: Pipe) {
-        let line = sys::printable(line);
+        // Only matched against, never shown: `trim` drops a Windows `\r`.
+        let line = line.trim();
         let stdout = pipe == Pipe::Stdout;
         if stdout
             && let Some(session) = line.strip_prefix("Starting session with SessionId: ")
@@ -593,14 +594,14 @@ impl Output {
         // ID, runs after StartSession succeeded, so a CLI that ends without
         // one for any other reason may have left a session open.
         if pipe == Pipe::Stderr {
-            let error = cleanup::without_cli_prefix(&line);
+            let error = cleanup::without_cli_prefix(line);
             if error.contains("when calling the StartSession operation")
                 || cleanup::credentials_missing(error)
             {
                 self.start_refused = true;
             }
         }
-        if let Some(message) = diagnostic(&line) {
+        if let Some(message) = diagnostic(line) {
             self.last_diagnostic = Some(message.into());
         }
     }
