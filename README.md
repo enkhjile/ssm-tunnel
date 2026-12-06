@@ -53,8 +53,9 @@ told to stop. Cancelling one attempt never touches another, even with the
 same settings. `observe_cleanup` resolves with the remote termination outcome
 whether `open` succeeded, failed or was cancelled, including when the session
 ID arrived after startup ended, and with `None` once no report can come:
-`open` failed before starting anything, or every clone of the attempt was
-dropped with no report waiting.
+`open` failed before starting anything, the CLI ended on its own without a
+session ID (AWS refused to start the session, so there is none to end), or
+every clone of the attempt was dropped with no report waiting.
 `Outcome::is_transient` separates a retry-worthy failure from one that needs
 the user (`needs_user_action`: credentials, permissions).
 
@@ -84,7 +85,8 @@ early-entry hook**: `ssm_tunnel::dispatch_watchdog()` must be the first thing
 in a process where it never ran fails with an error naming the hook; without
 that check the re-executed copy would run the consumer's own `main` again (a
 second app window, in a GUI app) and the tunnel would fail as if AWS were
-misconfigured.
+misconfigured. `Cleanup::retry` there starts nothing and returns
+`Outcome::Unconfirmed`.
 
 - **Unix:** the watchdog's stdin is a pipe only the owner holds. EOF (the owner
   dropped the tunnel, or died in any way, including `SIGKILL`) sends `SIGTERM`

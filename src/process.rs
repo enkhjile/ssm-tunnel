@@ -46,6 +46,8 @@ fn dispatched(dispatched: bool) -> io::Result<()> {
 
 pub(crate) struct Process {
     pub child: Option<Child>,
+    /// Told to stop by its owner, rather than ending on its own.
+    pub stopped: bool,
 }
 impl Process {
     pub fn spawn(command: Command) -> io::Result<Self> {
@@ -86,9 +88,11 @@ impl Process {
         }
         Ok(Self {
             child: Some(crate::sys::spawn(&mut helper)?),
+            stopped: false,
         })
     }
     pub fn stop(&mut self) {
+        self.stopped = true;
         if let Some(child) = &mut self.child {
             drop(child.stdin.take());
         }
@@ -132,6 +136,8 @@ impl Drop for Process {
 ///
 /// Opening a tunnel or probing tools in a process where this never ran fails
 /// with an error saying so, rather than starting a second copy of the program.
+/// [`Cleanup::retry`](crate::Cleanup::retry) there starts nothing and returns
+/// [`Outcome::Unconfirmed`](crate::Outcome::Unconfirmed).
 pub fn dispatch_watchdog() -> Option<i32> {
     let Ok(payload) = std::env::var(COMMAND) else {
         DISPATCHED.store(true, Ordering::Release);
@@ -550,6 +556,7 @@ mod windows_tests {
             .stdout(Stdio::piped());
         let mut process = Process {
             child: Some(crate::sys::spawn(&mut command).unwrap()),
+            stopped: false,
         };
         let stdout = process.child.as_mut().unwrap().stdout.take().unwrap();
         let (send, receive) = mpsc::channel();

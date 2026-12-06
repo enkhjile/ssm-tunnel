@@ -229,8 +229,9 @@ impl Attempt {
     /// once, to whichever watch takes it first, whether the tunnel was
     /// dropped after use, after a failed or cancelled startup, or before its
     /// session ID arrived. Resolves to `None` once no report can come:
-    /// [`Tunnel::open`] failed before starting anything, or every clone of
-    /// this attempt was dropped with no report waiting.
+    /// [`Tunnel::open`] failed before starting anything, the CLI ended on its
+    /// own without a session ID (AWS refused to start one), or every clone
+    /// of this attempt was dropped with no report waiting.
     pub fn observe_cleanup(&self) -> CleanupWatch {
         CleanupWatch(self.0.cleanup.clone())
     }
@@ -294,7 +295,8 @@ impl CleanupWatch {
     }
     /// As [`CleanupWatch::wait`], giving up after `timeout`.
     pub fn wait_timeout(&self, timeout: Duration) -> Option<Cleanup> {
-        self.wait_until(Some(Instant::now() + timeout))
+        // A timeout too large to add to now never ends, as with `wait`.
+        self.wait_until(Instant::now().checked_add(timeout))
     }
     fn wait_until(&self, deadline: Option<Instant>) -> Option<Cleanup> {
         let mut state = lock(&self.0.state);
@@ -377,6 +379,9 @@ impl Cleanup {
     /// Runs `terminate-session` again with the original CLI, profile and
     /// region, through the CLI's normal credential chain. Blocks for at most
     /// about four seconds. Does not update `self`.
+    ///
+    /// In a process that never ran [`dispatch_watchdog`] nothing can be
+    /// started, so this returns [`Outcome::Unconfirmed`].
     pub fn retry(&self) -> Outcome {
         match &self.session {
             Some(session) => terminate(&self.config, session),
@@ -748,7 +753,8 @@ impl Tunnel {
     /// blocking until the plugin's loopback listener is ready, the session
     /// ends, the startup timeout passes, or `attempt` is cancelled.
     pub fn open(config: &Config, host: &str, port: u16, attempt: &Attempt) -> Result<Self, Error> {
-        let deadline = Instant::now() + config.startup_timeout;
+        // A timeout too large to add to now never ends.
+        let deadline = Instant::now().checked_add(config.startup_timeout);
         // Claimed first: once this call owns the attempt and starts nothing,
         // no report can come, and a waiting watch is told so.
         attempt.claim()?;
@@ -790,12 +796,12 @@ impl Tunnel {
                 tunnel.local.set_port(port);
                 return Ok(tunnel);
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(Error::new(
                     ErrorKind::Timeout,
                     format!(
-                        "SSM tunnel did not become ready within {} seconds. {reason}",
-                        config.startup_timeout.as_secs()
+                        "SSM tunnel did not become ready within {:?}. {reason}",
+                        config.startup_timeout
                     ),
                 ));
             }
@@ -953,17 +959,29 @@ fn terminate(config: &Config, session: &str) -> Outcome {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        lock(&self.process).stop();
+        // Read before stopping it: a CLI that ended without being told to,
+        // say because AWS refused StartSession, and never printed a session
+        // ID started no session, so there is nothing to terminate or warn
+        // about. One stopped by `cancel` or a timeout might have.
+        let ended_unasked = {
+            let mut process = lock(&self.process);
+            let ended = !process.stopped && (lock(&self.output).closed || !process.running());
+            process.stop();
+            ended
+        };
         let output = self.output.clone();
         let config = self.config.clone();
         let attempt = self.attempt.clone();
-        thread::spawn(move || {
-            let session = cleanup_session(&output, Duration::from_secs(1));
-            let outcome = session
-                .as_deref()
-                .map_or(Outcome::MissingId, |session| terminate(&config, session));
-            attempt.report(Cleanup::new(&config, session, outcome));
-        });
+        thread::spawn(
+            move || match cleanup_session(&output, Duration::from_secs(1)) {
+                Some(session) => {
+                    let outcome = terminate(&config, &session);
+                    attempt.report(Cleanup::new(&config, Some(session), outcome));
+                }
+                None if ended_unasked => attempt.0.no_report(),
+                None => attempt.report(Cleanup::new(&config, None, Outcome::MissingId)),
+            },
+        );
     }
 }
 
@@ -1357,6 +1375,17 @@ mod tests {
         }
     }
     #[test]
+    fn an_endless_timeout_does_not_overflow() {
+        let config = Config {
+            startup_timeout: Duration::MAX,
+            ..Config::new("not-an-instance")
+        };
+        let attempt = Attempt::new();
+        let error = Tunnel::open(&config, "host", 5432, &attempt).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidConfig);
+        assert_eq!(attempt.observe_cleanup().wait_timeout(Duration::MAX), None);
+    }
+    #[test]
     fn dropping_attempt_owner_cancels_its_worker() {
         let attempt = Attempt::new();
         let owner = attempt.guard();
@@ -1632,6 +1661,32 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn a_refused_start_reports_no_cleanup_but_a_cancelled_one_does() {
+        // The fake CLI exits 1 without printing a session ID, as the AWS CLI
+        // does when StartSession is refused.
+        let fixture = Fixture::new("fail");
+        let watch = fixture.attempt.observe_cleanup();
+        let error = Tunnel::open(&fixture.config, "db.example", 5432, &fixture.attempt)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Ended);
+        let started = Instant::now();
+        assert_eq!(watch.wait_timeout(SETTLE).map(|c| c.outcome), None);
+        assert!(started.elapsed() < SETTLE, "the watch was never resolved");
+
+        let fixture = Fixture::new("hang");
+        let watch = fixture.attempt.observe_cleanup();
+        let worker = {
+            let (config, attempt) = (fixture.config.clone(), fixture.attempt.clone());
+            thread::spawn(move || Tunnel::open(&config, "db.example", 5432, &attempt))
+        };
+        thread::sleep(Duration::from_millis(200));
+        fixture.attempt.cancel();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(cleanup_result(watch).outcome, Outcome::MissingId);
+    }
+
+    #[test]
     fn plugin_exit_is_not_a_live_tunnel() {
         let fixture = Fixture::new("exit");
         let tunnel = fixture.open();
@@ -1651,7 +1706,12 @@ mod lifecycle_tests {
         let error = Tunnel::open(&fixture.config, "db.example", 5432, &fixture.attempt)
             .err()
             .unwrap();
-        assert!(error.message().contains("did not become ready"));
+        assert!(
+            error
+                .message()
+                .contains("did not become ready within 100ms"),
+            "{error}"
+        );
         fixture.config.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
         let attempt = Attempt::new();
         let worker = {
