@@ -561,6 +561,8 @@ struct Output {
     last_diagnostic: Option<String>,
     closed: bool,
     stdout_done: bool,
+    /// A StartSession refusal arrives on stderr, which can end after stdout.
+    stderr_done: bool,
     /// AWS said no before any session existed.
     start_refused: bool,
 }
@@ -697,8 +699,10 @@ fn drain(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, pipe: P
         if !oversized && !line.is_empty() {
             emit(&line);
         }
-        if pipe == Pipe::Stdout {
-            lock(&output).stdout_done = true;
+        let mut output = lock(&output);
+        match pipe {
+            Pipe::Stdout => output.stdout_done = true,
+            Pipe::Stderr => output.stderr_done = true,
         }
     });
 }
@@ -710,7 +714,8 @@ fn cleanup_session(output: &Mutex<Output>, timeout: Duration) -> Option<String> 
     loop {
         {
             let output = lock(output);
-            if output.session.is_some() || output.stdout_done || Instant::now() >= deadline {
+            let ended = output.stdout_done && output.stderr_done;
+            if output.session.is_some() || ended || Instant::now() >= deadline {
                 return output.session.clone();
             }
         }
@@ -901,9 +906,10 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_returns_on_stdout_eof_before_timeout() {
+    fn cleanup_returns_on_eof_before_timeout() {
         let output = Arc::new(Mutex::new(Output::default()));
         drain(std::io::empty(), output.clone(), Pipe::Stdout);
+        drain(std::io::empty(), output.clone(), Pipe::Stderr);
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
         assert_eq!(cleanup_session(&output, timeout), None);
@@ -911,6 +917,26 @@ mod tests {
             started.elapsed() < timeout,
             "EOF must end the wait, not the deadline"
         );
+    }
+
+    #[test]
+    fn cleanup_reads_a_refusal_that_ends_after_stdout() {
+        let output = Arc::new(Mutex::new(Output::default()));
+        drain(std::io::empty(), output.clone(), Pipe::Stdout);
+        let late = output.clone();
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drain(
+                std::io::Cursor::new(
+                    b"An error occurred (TargetNotConnected) when calling the StartSession operation: offline",
+                ),
+                late,
+                Pipe::Stderr,
+            );
+        });
+        assert_eq!(cleanup_session(&output, Duration::from_secs(2)), None);
+        assert!(lock(&output).start_refused, "stderr was read to its end");
+        reader.join().unwrap();
     }
 
     #[test]
