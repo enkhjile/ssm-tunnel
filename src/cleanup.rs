@@ -95,17 +95,11 @@ impl Cleanup {
 // Keep the established command environment when possible, but cleanup does
 // not require the Session Manager plugin itself.
 fn cleanup_command(config: &Config, args: &[String]) -> Result<Command, Error> {
-    let mut command = match command(config, args) {
-        Ok(command) => command,
-        Err(_) => {
-            let mut command = aws_command(&executable(config.aws_cli.as_deref(), Tool::Aws)?);
-            command.args(args);
-            command
-        }
-    };
-    // --output controls stdout, not errors. Older CLIs ignore this environment setting.
-    command.env("AWS_CLI_ERROR_FORMAT", "legacy");
-    Ok(command)
+    command(config, args).or_else(|_| {
+        let mut command = aws_command(&executable(config.aws_cli.as_deref(), Tool::Aws)?);
+        command.args(args);
+        Ok(command)
+    })
 }
 
 fn classify(success: bool, stdout: &[u8], stderr: &[u8], session: &str) -> Outcome {
@@ -393,25 +387,29 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_pins_error_format_with_and_without_plugin() {
+    fn start_and_cleanup_pin_error_format_with_and_without_plugin() {
         let executable = std::env::current_exe().unwrap();
+        let format = |command: Command| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "AWS_CLI_ERROR_FORMAT")
+                .and_then(|(_, value)| value.map(std::ffi::OsStr::to_owned))
+        };
+        let legacy = Some(std::ffi::OsString::from("legacy"));
         for plugin in [
             executable.clone(),
             executable.with_extension("missing-plugin"),
         ] {
             let config = Config {
                 aws_cli: Some(executable.clone()),
-                session_manager_plugin: Some(plugin),
+                session_manager_plugin: Some(plugin.clone()),
                 ..config()
             };
-            let command = cleanup_command(&config, &[]).unwrap();
-            assert_eq!(
-                command
-                    .get_envs()
-                    .find(|(key, _)| *key == "AWS_CLI_ERROR_FORMAT")
-                    .and_then(|(_, value)| value),
-                Some(std::ffi::OsStr::new("legacy"))
-            );
+            assert_eq!(format(cleanup_command(&config, &[]).unwrap()), legacy);
+            // A start needs the plugin, and reads a refusal from stderr.
+            if plugin == executable {
+                assert_eq!(format(command(&config, &[]).unwrap()), legacy);
+            }
         }
     }
     #[test]
