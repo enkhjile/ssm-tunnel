@@ -487,7 +487,10 @@ fn aws_command(path: &Path) -> Command {
     let mut command = Command::new(path);
     command
         .env("AWS_PAGER", "")
-        .env("AWS_CLI_AUTO_PROMPT", "off");
+        .env("AWS_CLI_AUTO_PROMPT", "off")
+        // The errors are read, as a start's refusal or a cleanup's outcome,
+        // and `--output` sets only stdout's format. Older CLIs ignore this.
+        .env("AWS_CLI_ERROR_FORMAT", "legacy");
     command
 }
 
