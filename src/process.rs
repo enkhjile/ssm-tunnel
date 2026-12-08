@@ -143,23 +143,18 @@ impl Process {
             let send = send.clone();
             let exited = (pipe == Pipe::Stdout).then(|| exited.clone());
             thread::spawn(move || {
-                let marker = crate::EXITED.as_bytes();
                 let mut bytes = Vec::new();
                 let mut buffer = [0u8; 1024];
                 let result = loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break Ok(bytes),
                         Ok(count) => {
-                            // Only the new bytes, and the end of the old ones a
-                            // marker could straddle, need searching.
-                            let fresh = bytes.len().saturating_sub(marker.len() - 1);
+                            let read_before = bytes.len();
                             let room = (crate::OUTPUT_LIMIT + 1).saturating_sub(bytes.len());
                             bytes.extend_from_slice(&buffer[..count.min(room)]);
                             if let Some(exited) = &exited
                                 && exited.get().is_none()
-                                && bytes[fresh..]
-                                    .windows(marker.len())
-                                    .any(|part| part == marker)
+                                && marker_arrived(&bytes, read_before)
                             {
                                 let _ = exited.set(Instant::now());
                             }
@@ -173,6 +168,15 @@ impl Process {
         }
         (receive, exited)
     }
+}
+/// Whether the watchdog's exit marker ends in `bytes[read_before..]`, the
+/// latest read. Only that read is searched, together with the end of the
+/// earlier ones, which a marker split across two reads begins in.
+fn marker_arrived(bytes: &[u8], read_before: usize) -> bool {
+    let marker = crate::EXITED.as_bytes();
+    bytes[read_before.saturating_sub(marker.len() - 1)..]
+        .windows(marker.len())
+        .any(|part| part == marker)
 }
 /// The file this process runs, to start again as its watchdog.
 fn own_executable() -> io::Result<std::path::PathBuf> {
@@ -391,6 +395,27 @@ mod hook_tests {
         assert!(super::ensure_dispatched(true).is_ok());
         let error = super::ensure_dispatched(false).unwrap_err();
         assert!(error.to_string().contains("dispatch_watchdog"), "{error}");
+    }
+
+    #[test]
+    fn an_exit_marker_split_across_two_reads_is_found() {
+        let marker = crate::EXITED.as_bytes();
+        let mut bytes = b"{\"SessionId\":\"s-1\"}\n".to_vec();
+        for split in 1..marker.len() {
+            let mut read = bytes.clone();
+            read.extend_from_slice(&marker[..split]);
+            let read_before = read.len();
+            assert!(!super::marker_arrived(&read, 0), "half a marker is not one");
+            read.extend_from_slice(&marker[split..]);
+            assert!(
+                super::marker_arrived(&read, read_before),
+                "split at {split}"
+            );
+        }
+        // A marker wholly inside earlier reads was already seen then.
+        bytes.extend_from_slice(marker);
+        bytes.extend_from_slice(b"\nlater output");
+        assert!(!super::marker_arrived(&bytes, bytes.len() - 6));
     }
 }
 

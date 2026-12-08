@@ -1023,7 +1023,8 @@ mod tests {
             assert!(arguments(&config(), host, 5432).is_err());
         }
         assert!(arguments(&config(), "host", 0).is_err());
-        for target in ["", "-x", "ecs:cluster", "i-nothex"] {
+        // "i-zzzzzzzz" has a valid length, so only the hex check refuses it.
+        for target in ["", "-x", "ecs:cluster", "i-zzzzzzzz", "i-0123456789abcdefg"] {
             assert_eq!(
                 Config::new(target).validate().unwrap_err().kind(),
                 ErrorKind::InvalidConfig
@@ -1544,6 +1545,47 @@ mod lifecycle_tests {
         assert_eq!(cleanup_result(watch).outcome, Outcome::MissingId);
     }
 
+    #[test]
+    fn a_refusal_skips_the_report_only_when_the_cli_ended_on_its_own() {
+        // Both CLIs said AWS refused, and both have exited by the drop; only
+        // the one the app stopped still reports.
+        for (script, stopped_by_app, outcome) in [
+            ("exit 1", false, None),
+            ("exec sleep 60", true, Some(Outcome::MissingId)),
+        ] {
+            let attempt = Attempt::new();
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let process = attempt.spawn(command).unwrap();
+            if stopped_by_app {
+                lock(&process).stop();
+            }
+            let deadline = Instant::now() + SETTLE;
+            while lock(&process).running() {
+                assert!(Instant::now() < deadline, "{script}: never exited");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let output = Output {
+                start_refused: true,
+                stdout_done: true,
+                stderr_done: true,
+                ..Output::default()
+            };
+            let watch = attempt.observe_cleanup();
+            drop(Tunnel {
+                local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                process,
+                output: Arc::new(Mutex::new(output)),
+                config: config(),
+                attempt,
+            });
+            assert_eq!(
+                watch.wait_timeout(SETTLE).map(|cleanup| cleanup.outcome),
+                outcome,
+                "{script}"
+            );
+        }
+    }
     #[test]
     fn cancel_during_a_spawn_stops_the_process_before_returning() {
         let attempt = Attempt::new();
